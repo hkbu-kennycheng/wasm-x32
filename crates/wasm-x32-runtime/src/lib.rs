@@ -48,16 +48,24 @@ const REG_RIP: usize = 16;
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SigSet {
-    val: [usize; 16],
+    val: [usize; 128 / size_of::<usize>()],
 }
 
+/// Exact glibc `struct sigaction` layout (NOT kernel `k_sigaction`):
+/// `sa_sigaction`, then 128-byte `sa_mask`, then `i32 sa_flags`, then `sa_restorer`.
 #[repr(C)]
 struct SigAction {
     sa_sigaction: usize,
-    sa_flags: usize,
-    sa_restorer: usize,
     sa_mask: SigSet,
+    sa_flags: i32,
+    sa_restorer: usize,
 }
+
+const _: () = assert!(size_of::<SigSet>() == 128, "glibc sigset_t is 128 bytes");
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(offset_of!(SigAction, sa_flags) == 136 && size_of::<SigAction>() == 152);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(offset_of!(SigAction, sa_flags) == 132 && size_of::<SigAction>() == 140);
 
 #[repr(C)]
 struct StackT {
@@ -430,7 +438,15 @@ impl ExecutableCode {
             for rel in relocs {
                 let patch_addr = (base as usize) + (rel.patch_offset as usize);
                 let next_ip = patch_addr + 4;
-                let disp = (rel.target_addr as isize - next_ip as isize) as i32;
+                let diff = (rel.target_addr as u64).wrapping_sub(next_ip as u64) as i64;
+                if diff < i32::MIN as i64 || diff > i32::MAX as i64 {
+                    munmap(ptr, alloc_len);
+                    return Err(format!(
+                        "call rel32 out of range: target={:#x} next_ip={:#x} diff={}",
+                        rel.target_addr, next_ip, diff
+                    ));
+                }
+                let disp = diff as i32;
                 core::ptr::copy_nonoverlapping(
                     disp.to_le_bytes().as_ptr(),
                     patch_addr as *mut u8,
@@ -639,9 +655,11 @@ pub fn install_signal_handlers() {
     }
     let sa = SigAction {
         sa_sigaction: wasm_signal_handler as *const () as usize,
-        sa_flags: (SA_SIGINFO | SA_ONSTACK | SA_NODEFER) as usize,
+        sa_mask: SigSet {
+            val: [0; 128 / size_of::<usize>()],
+        },
+        sa_flags: SA_SIGINFO | SA_ONSTACK | SA_NODEFER,
         sa_restorer: 0,
-        sa_mask: SigSet { val: [0; 16] },
     };
     unsafe {
         sigaction(SIGSEGV, &sa, core::ptr::null_mut());

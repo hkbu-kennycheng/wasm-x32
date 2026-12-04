@@ -649,18 +649,15 @@ impl Assembler {
         self.emit_i32(0);
     }
 
-    /// Direct 5-byte `call rel32` to an external host/simdutf address (patched once slab base is known),
-    /// or falls back to `mov r11, imm64; call r11` on LP64 when target exceeds ±2 GiB.
+    /// Call an external host/simdutf address safely on both x32 and LP64.
+    /// On x32, `mov r11d, imm32; call r11` zero-extends into 64-bit `r11` and reaches
+    /// any 32-bit address even when mmap code slabs (~0xf7xxxxxx) and PIE text (~0x56xxxxxx)
+    /// are >2 GiB apart (where signed `call rel32` would overflow 64-bit RIP).
     pub fn call_external(&mut self, target_addr: usize) {
         #[cfg(all(target_arch = "x86_64", target_pointer_width = "32"))]
         {
-            // On x32, the entire 4 GiB address space is reachable via rel32!
-            self.emit_u8(0xE8);
-            self.relocs.push(Reloc {
-                patch_offset: self.code.len() as u32,
-                target_addr,
-            });
-            self.emit_i32(0);
+            self.mov_ri32(Gpr::R11, target_addr as u32 as i32);
+            self.call_reg(Gpr::R11);
         }
         #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "32")))]
         {

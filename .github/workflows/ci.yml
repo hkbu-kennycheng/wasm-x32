@@ -65,7 +65,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --workspace --target x86_64-unknown-linux-gnux32 --no-run
+          cargo test --workspace --target x86_64-unknown-linux-gnux32 --no-run --message-format=json \
+            | python3 -c '
+          import json, os, sys
+          cwd = os.getcwd()
+          bins = []
+          for line in sys.stdin:
+              try:
+                  msg = json.loads(line)
+              except Exception:
+                  continue
+              if msg.get("reason") == "compiler-artifact" and msg.get("profile", {}).get("test"):
+                  exe = msg.get("executable")
+                  if exe:
+                      bins.append(os.path.relpath(exe, cwd))
+          for b in sorted(set(bins)):
+              print(b)
+          ' > .x32-test-bins.txt
+          cat .x32-test-bins.txt
           cargo build --release --target x86_64-unknown-linux-gnux32 --bin wasm-x32-cli
           file target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli
 
@@ -88,17 +105,20 @@ jobs:
           set -euo pipefail
           echo "=== Guest ABI check ==="
           uname -a
-          file /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli
+          if command -v file >/dev/null 2>&1; then
+            file /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli
+          fi
+          ldd /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli || true
 
           echo "=== Running x32 unit & trap test binaries ==="
           ran=0
-          for bin in /cork/target/x86_64-unknown-linux-gnux32/debug/deps/*; do
-            if [ -x "${bin}" ] && [ -f "${bin}" ] && [[ "${bin}" != *.so ]] && [[ "${bin}" != *.d ]]; then
-              echo "--- Running $(basename "${bin}") ---"
-              "${bin}" --nocapture
-              ran=$((ran + 1))
-            fi
-          done
+          while IFS= read -r rel; do
+            [ -n "${rel}" ] || continue
+            bin="/cork/${rel}"
+            echo "--- Running $(basename "${bin}") ---"
+            "${bin}" --nocapture
+            ran=$((ran + 1))
+          done < /cork/.x32-test-bins.txt
           echo "Executed ${ran} x32 test binaries."
           [ "${ran}" -gt 0 ]
 
