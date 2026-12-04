@@ -27,3 +27,93 @@ jobs:
       - name: Run CLI differential, benchmark & VA soak suite
         shell: bash
         run: cargo run --release --bin wasm-x32-cli
+
+  test-x32:
+    name: Test & Benchmark (linux-x32 QEMU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Install QEMU, rootfs & x32 multilib tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils busybox-static cpio gzip xz-utils zstd e2fsprogs \
+            g++-multilib
+
+      - name: Ensure Rust linux-x32 target
+        shell: bash
+        run: |
+          rustup target add x86_64-unknown-linux-gnux32
+          rustc --version
+          cargo --version
+
+      - name: Cross-compile workspace tests & CLI for x86_64-unknown-linux-gnux32
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --target x86_64-unknown-linux-gnux32 --no-run
+          cargo build --release --target x86_64-unknown-linux-gnux32 --bin wasm-x32-cli
+          file target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli
+
+      - name: Restore QEMU x32 VM cache
+        id: vm-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /tmp/cork-x32-vm/vmlinuz
+            /tmp/cork-x32-vm/initrd.img
+            /tmp/cork-x32-vm/rootfs.img
+          key: x32-qemu-vm-v1-${{ hashFiles('scripts/run-x32-qemu-ci.sh') }}
+
+      - name: Execute x32 tests & benchmarks inside Gentoo x32 QEMU VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/wasm-x32-guest.sh <<'GUEST_EOF'
+          #!/bin/bash
+          set -euo pipefail
+          echo "=== Guest ABI check ==="
+          uname -a
+          file /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli
+
+          echo "=== Running x32 unit & trap test binaries ==="
+          ran=0
+          for bin in /cork/target/x86_64-unknown-linux-gnux32/debug/deps/*; do
+            if [ -x "${bin}" ] && [ -f "${bin}" ] && [[ "${bin}" != *.so ]] && [[ "${bin}" != *.d ]]; then
+              echo "--- Running $(basename "${bin}") ---"
+              "${bin}" --nocapture
+              ran=$((ran + 1))
+            fi
+          done
+          echo "Executed ${ran} x32 test binaries."
+          [ "${ran}" -gt 0 ]
+
+          echo "=== Running x32 CLI info & benchmark ==="
+          /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli --info
+          /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli
+          GUEST_EOF
+          scripts/run-x32-qemu-ci.sh /tmp/wasm-x32-guest.sh
+
+      - name: Save QEMU x32 VM cache
+        if: always() && steps.vm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /tmp/cork-x32-vm/vmlinuz
+            /tmp/cork-x32-vm/initrd.img
+            /tmp/cork-x32-vm/rootfs.img
+          key: x32-qemu-vm-v1-${{ hashFiles('scripts/run-x32-qemu-ci.sh') }}

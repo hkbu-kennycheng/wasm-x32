@@ -650,6 +650,7 @@ pub fn install_signal_handlers() {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
 global_asm!(
     ".global enter_wasm_trampoline",
     ".type enter_wasm_trampoline, @function",
@@ -726,6 +727,86 @@ global_asm!(
     off_base = const VMContext::OFF_MEM0_BASE,
     off_len = const VMContext::OFF_MEM0_LEN,
 );
+
+
+#[cfg(target_pointer_width = "32")]
+global_asm!(
+    ".global enter_wasm_trampoline",
+    ".type enter_wasm_trampoline, @function",
+    "enter_wasm_trampoline:",
+    // System V x86_64 / x32 ABI:
+    //   rdi = entry_fn (usize)
+    //   rsi = vmctx_ptr (usize)
+    //   rdx = arg0 (i64)
+    //   rcx = arg1 (i64)
+    //   r8  = jmp_buf_ptr (*mut TrapJumpBuf)
+    //   r9  = out_result_ptr (*mut i64)
+    // Returns 0 on normal completion, 1 on trapped unwind.
+    "push rbp",
+    "mov rbp, rsp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "push r9",              // save out_result_ptr (also aligns stack to 16 bytes!)
+    // Save callee-saved regs into *r8 (TrapJumpBuf)
+    "mov [r8 + 0], rbx",
+    "mov [r8 + 8], rbp",
+    "mov [r8 + 16], r12",
+    "mov [r8 + 24], r13",
+    "mov [r8 + 32], r14",
+    "mov [r8 + 40], r15",
+    "mov [r8 + 48], rsp",
+    "lea rax, [rip + .Ltrap_land]",
+    "mov [r8 + 56], rax",
+    // Pin Wasm VM registers: r12 = vmctx, r14 = mem0_base, r15 = mem0_len
+    "mov r12, rsi",
+    "mov r14d, dword ptr [r12 + {off_base}]",
+    "mov r15d, dword ptr [r12 + {off_len}]",
+    // Pass Wasm args in rdi = arg0, rsi = arg1; call entry_fn in rax
+    "mov rax, rdi",
+    "mov rdi, rdx",
+    "mov rsi, rcx",
+    "call rax",
+    // Normal return: store rax into *out_result_ptr, return 0
+    "pop r9",
+    "mov [r9], rax",
+    "xor eax, eax",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+    ".Ltrap_land:",
+    "pop r9",
+    "mov eax, 1",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+
+    ".global trap_resume_trampoline",
+    ".type trap_resume_trampoline, @function",
+    "trap_resume_trampoline:",
+    // rdi = *const TrapJumpBuf (set by signal handler)
+    "mov rbx, [rdi + 0]",
+    "mov rbp, [rdi + 8]",
+    "mov r12, [rdi + 16]",
+    "mov r13, [rdi + 24]",
+    "mov r14, [rdi + 32]",
+    "mov r15, [rdi + 40]",
+    "mov rsp, [rdi + 48]",
+    "jmp qword ptr [rdi + 56]",
+    off_base = const VMContext::OFF_MEM0_BASE,
+    off_len = const VMContext::OFF_MEM0_LEN,
+);
+
 
 extern "C" {
     fn enter_wasm_trampoline(
