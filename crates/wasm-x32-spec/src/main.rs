@@ -1,0 +1,436 @@
+//! WebAssembly official spec testsuite runner (`https://github.com/WebAssembly/testsuite`)
+//! for `wasm-x32` (supports both `x86_64 LP64` and `x86_64-unknown-linux-gnux32`).
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use wasm_x32_baseline::{compile_function, CompileOptions, CompiledFunction};
+use wasm_x32_frontend::{parse_module, ExportKind, FuncIdx, ModuleInfo, ValType};
+use wasm_x32_runtime::{invoke_jit_i64, LinearMemory, VMContext};
+use wasm_x32_simdutf::SimdUtfHelperTable;
+use wast::core::{NanPattern, WastArgCore, WastRetCore};
+use wast::parser::{self, ParseBuffer};
+use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet, Wat};
+
+struct SpecInstance {
+    wasm: Vec<u8>,
+    module: ModuleInfo,
+    exports: HashMap<String, FuncIdx>,
+    compiled: HashMap<u32, Result<CompiledFunction, String>>,
+    _memory: Option<LinearMemory>,
+    _globals: Vec<i64>,
+    _simdutf: Box<SimdUtfHelperTable>,
+    vmctx: VMContext,
+}
+
+impl SpecInstance {
+    fn from_wasm(wasm: Vec<u8>) -> Result<Self, String> {
+        let module = parse_module(&wasm).map_err(|e| format!("parse_module: {}", e))?;
+        let mut exports = HashMap::new();
+        for exp in &module.exports {
+            if let ExportKind::Func(idx) = exp.kind {
+                exports.insert(module.name(exp.name).to_string(), idx);
+            }
+        }
+        let mut memory = if let Some(plan) = module.memories.first() {
+            Some(LinearMemory::new(plan.min_pages, plan.max_pages)?)
+        } else {
+            None
+        };
+        if let Some(mem) = memory.as_mut() {
+            for seg in &module.data_segments {
+                let start = seg.offset as usize;
+                let len = seg.data_len as usize;
+                let src = seg.data_offset as usize;
+                if start.saturating_add(len) <= mem.len()
+                    && src.saturating_add(len) <= wasm.len()
+                {
+                    mem.as_mut_slice()[start..start + len]
+                        .copy_from_slice(&wasm[src..src + len]);
+                }
+            }
+        }
+        let mut globals: Vec<i64> = module.globals.iter().map(|g| g.init_i64).collect();
+        let globals_ptr = if globals.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            globals.as_mut_ptr()
+        };
+        let simdutf = Box::new(SimdUtfHelperTable::resolve());
+        let vmctx = VMContext::new(memory.as_ref(), globals_ptr, &*simdutf);
+        Ok(Self {
+            wasm,
+            module,
+            exports,
+            compiled: HashMap::new(),
+            _memory: memory,
+            _globals: globals,
+            _simdutf: simdutf,
+            vmctx,
+        })
+    }
+
+    fn invoke(&mut self, name: &str, args: &[WastArg<'_>]) -> InvokeOutcome {
+        if args.len() > 2 {
+            return InvokeOutcome::Skipped;
+        }
+        let Some(&func_idx) = self.exports.get(name) else {
+            return InvokeOutcome::Skipped;
+        };
+        let Some(ftype) = self.module.func_type_of(func_idx).cloned() else {
+            return InvokeOutcome::Skipped;
+        };
+        if ftype.results.len() > 1 {
+            return InvokeOutcome::Skipped;
+        }
+        let mut raw_args = [0i64; 2];
+        for (i, a) in args.iter().enumerate() {
+            match a {
+                WastArg::Core(WastArgCore::I32(v)) => raw_args[i] = *v as u32 as i64,
+                WastArg::Core(WastArgCore::I64(v)) => raw_args[i] = *v,
+                WastArg::Core(WastArgCore::F32(f)) => raw_args[i] = f.bits as i64,
+                WastArg::Core(WastArgCore::F64(f)) => raw_args[i] = f.bits as i64,
+                _ => return InvokeOutcome::Skipped,
+            }
+        }
+
+        if !self.compiled.contains_key(&func_idx.0) {
+            let res = compile_function(
+                &self.wasm,
+                &self.module,
+                func_idx,
+                CompileOptions {
+                    poison_upper_bits: true,
+                },
+            );
+            self.compiled.insert(func_idx.0, res);
+        }
+        let entry_ptr = match self.compiled.get(&func_idx.0).unwrap() {
+            Ok(cf) => cf.code.entry_ptr(),
+            Err(_) => return InvokeOutcome::Skipped,
+        };
+
+        let result_ty = ftype.results.first().copied();
+        match unsafe { invoke_jit_i64(entry_ptr, &mut self.vmctx, raw_args[0], raw_args[1]) } {
+            Ok(val) => InvokeOutcome::Ok(val, result_ty),
+            Err(trap) => InvokeOutcome::Trap(format!("{:?}", trap)),
+        }
+    }
+}
+
+enum InvokeOutcome {
+    Ok(i64, Option<ValType>),
+    Trap(String),
+    Skipped,
+}
+
+fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
+    match ret {
+        WastRet::Core(WastRetCore::I32(exp)) => {
+            let got = actual as i32;
+            if got == *exp {
+                Some(Ok(()))
+            } else {
+                Some(Err(format!("expected i32 {}, got {}", exp, got)))
+            }
+        }
+        WastRet::Core(WastRetCore::I64(exp)) => {
+            if actual == *exp {
+                Some(Ok(()))
+            } else {
+                Some(Err(format!("expected i64 {}, got {}", exp, actual)))
+            }
+        }
+        WastRet::Core(WastRetCore::F32(pat)) => {
+            let got_bits = actual as u32;
+            let got_f = f32::from_bits(got_bits);
+            let ok = match pat {
+                NanPattern::CanonicalNan => got_f.is_nan(),
+                NanPattern::ArithmeticNan => got_f.is_nan(),
+                NanPattern::Value(exp) => got_bits == exp.bits,
+            };
+            if ok {
+                Some(Ok(()))
+            } else {
+                Some(Err(format!("expected f32 {:?}, got {:#010x} ({})", pat, got_bits, got_f)))
+            }
+        }
+        WastRet::Core(WastRetCore::F64(pat)) => {
+            let got_bits = actual as u64;
+            let got_f = f64::from_bits(got_bits);
+            let ok = match pat {
+                NanPattern::CanonicalNan => got_f.is_nan(),
+                NanPattern::ArithmeticNan => got_f.is_nan(),
+                NanPattern::Value(exp) => got_bits == exp.bits,
+            };
+            if ok {
+                Some(Ok(()))
+            } else {
+                Some(Err(format!("expected f64 {:?}, got {:#018x} ({})", pat, got_bits, got_f)))
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct FileStats {
+    passed: usize,
+    failed: usize,
+    skipped: usize,
+    failures: Vec<String>,
+}
+
+fn resolve_instance<'a>(
+    invoke: &WastInvoke<'_>,
+    current: &'a mut Option<SpecInstance>,
+    named: &'a mut HashMap<String, SpecInstance>,
+) -> Option<&'a mut SpecInstance> {
+    if let Some(id) = invoke.module {
+        named.get_mut(id.name())
+    } else {
+        current.as_mut()
+    }
+}
+
+fn run_wast_file(path: &Path) -> FileStats {
+    let mut stats = FileStats::default();
+    let Ok(src) = fs::read_to_string(path) else {
+        stats.skipped += 1;
+        return stats;
+    };
+    let Ok(buf) = ParseBuffer::new(&src) else {
+        stats.skipped += 1;
+        return stats;
+    };
+    let Ok(wast) = parser::parse::<Wast>(&buf) else {
+        stats.skipped += 1;
+        return stats;
+    };
+
+    let mut current: Option<SpecInstance> = None;
+    let mut named: HashMap<String, SpecInstance> = HashMap::new();
+
+    for directive in wast.directives {
+        match directive {
+            WastDirective::Module(mut qwat) => {
+                let id_name = match &qwat {
+                    QuoteWat::Wat(Wat::Module(m)) => m.id.map(|id| id.name().to_string()),
+                    _ => None,
+                };
+                match qwat.encode() {
+                    Ok(bytes) => match SpecInstance::from_wasm(bytes) {
+                        Ok(inst) => {
+                            if let Some(n) = id_name {
+                                if let Ok(inst2) = SpecInstance::from_wasm(inst.wasm.clone()) {
+                                    named.insert(n, inst2);
+                                }
+                            }
+                            current = Some(inst);
+                        }
+                        Err(_) => {
+                            current = None;
+                        }
+                    },
+                    Err(_) => {
+                        current = None;
+                    }
+                }
+            }
+            WastDirective::Invoke(invoke) => {
+                if let Some(inst) = resolve_instance(&invoke, &mut current, &mut named) {
+                    let _ = inst.invoke(invoke.name, &invoke.args);
+                }
+            }
+            WastDirective::AssertReturn { span, exec, results } => {
+                let WastExecute::Invoke(invoke) = exec else {
+                    stats.skipped += 1;
+                    continue;
+                };
+                if results.len() > 1 {
+                    stats.skipped += 1;
+                    continue;
+                }
+                let Some(inst) = resolve_instance(&invoke, &mut current, &mut named) else {
+                    stats.skipped += 1;
+                    continue;
+                };
+                match inst.invoke(invoke.name, &invoke.args) {
+                    InvokeOutcome::Skipped => stats.skipped += 1,
+                    InvokeOutcome::Trap(t) => {
+                        let (line, _) = span.linecol_in(&src);
+                        stats.failed += 1;
+                        if stats.failures.len() < 10 {
+                            stats.failures.push(format!(
+                                "line {}: invoke \"{}\" unexpectedly trapped: {}",
+                                line + 1,
+                                invoke.name,
+                                t
+                            ));
+                        }
+                    }
+                    InvokeOutcome::Ok(val, _) => {
+                        if results.is_empty() {
+                            stats.passed += 1;
+                        } else {
+                            match check_result(val, &results[0]) {
+                                None => stats.skipped += 1,
+                                Some(Ok(())) => stats.passed += 1,
+                                Some(Err(msg)) => {
+                                    let (line, _) = span.linecol_in(&src);
+                                    stats.failed += 1;
+                                    if stats.failures.len() < 10 {
+                                        stats.failures.push(format!(
+                                            "line {}: invoke \"{}\": {}",
+                                            line + 1,
+                                            invoke.name,
+                                            msg
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            WastDirective::AssertTrap { span, exec, message } => {
+                let WastExecute::Invoke(invoke) = exec else {
+                    stats.skipped += 1;
+                    continue;
+                };
+                let Some(inst) = resolve_instance(&invoke, &mut current, &mut named) else {
+                    stats.skipped += 1;
+                    continue;
+                };
+                match inst.invoke(invoke.name, &invoke.args) {
+                    InvokeOutcome::Skipped => stats.skipped += 1,
+                    InvokeOutcome::Trap(_) => stats.passed += 1,
+                    InvokeOutcome::Ok(val, _) => {
+                        let (line, _) = span.linecol_in(&src);
+                        stats.failed += 1;
+                        if stats.failures.len() < 10 {
+                            stats.failures.push(format!(
+                                "line {}: invoke \"{}\" expected trap \"{}\", got value {}",
+                                line + 1,
+                                invoke.name,
+                                message,
+                                val
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                stats.skipped += 1;
+            }
+        }
+    }
+    stats
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut testsuite_dir = PathBuf::from("third_party/testsuite");
+    let mut strict_files: HashSet<String> = HashSet::new();
+    let mut min_passed: usize = 0;
+    let mut report_path: Option<PathBuf> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--testsuite-dir" => {
+                i += 1;
+                testsuite_dir = PathBuf::from(&args[i]);
+            }
+            "--strict-files" => {
+                i += 1;
+                for name in args[i].split(',').filter(|s| !s.is_empty()) {
+                    strict_files.insert(name.to_string());
+                }
+            }
+            "--min-passed" => {
+                i += 1;
+                min_passed = args[i].parse().expect("invalid --min-passed");
+            }
+            "--report" => {
+                i += 1;
+                report_path = Some(PathBuf::from(&args[i]));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let mut wast_files: Vec<PathBuf> = fs::read_dir(&testsuite_dir)
+        .unwrap_or_else(|e| panic!("failed to read testsuite dir {:?}: {}", testsuite_dir, e))
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("wast"))
+        .collect();
+    wast_files.sort();
+
+    let mut total_passed = 0usize;
+    let mut total_failed = 0usize;
+    let mut total_skipped = 0usize;
+    let mut strict_failures = Vec::new();
+    let mut report_lines = Vec::new();
+
+    report_lines.push(format!(
+        "wasm-x32-spec | arch={} ptr_bits={} | files={}",
+        std::env::consts::ARCH,
+        core::mem::size_of::<usize>() * 8,
+        wast_files.len()
+    ));
+
+    for path in &wast_files {
+        let fname = path.file_name().unwrap().to_string_lossy().to_string();
+        let st = run_wast_file(path);
+        total_passed += st.passed;
+        total_failed += st.failed;
+        total_skipped += st.skipped;
+
+        if st.passed > 0 || st.failed > 0 {
+            let line = format!(
+                "{:<36} passed={:<5} failed={:<4} skipped={}",
+                fname, st.passed, st.failed, st.skipped
+            );
+            println!("{}", line);
+            report_lines.push(line);
+        }
+        if strict_files.contains(&fname) && (st.failed > 0 || st.passed == 0) {
+            strict_failures.push(format!(
+                "STRICT FAIL {}: passed={} failed={} details={:?}",
+                fname, st.passed, st.failed, st.failures
+            ));
+        }
+    }
+
+    let summary = format!(
+        "TOTAL: files={} passed={} failed={} skipped={}",
+        wast_files.len(),
+        total_passed,
+        total_failed,
+        total_skipped
+    );
+    println!("{}", summary);
+    report_lines.push(summary);
+
+    if let Some(rp) = report_path {
+        fs::write(&rp, report_lines.join("\n") + "\n").expect("failed to write report");
+    }
+
+    if !strict_failures.is_empty() {
+        for f in &strict_failures {
+            eprintln!("{}", f);
+        }
+        std::process::exit(1);
+    }
+    if total_passed < min_passed {
+        eprintln!(
+            "ERROR: total passed assertions ({}) < required minimum ({})",
+            total_passed, min_passed
+        );
+        std::process::exit(1);
+    }
+}

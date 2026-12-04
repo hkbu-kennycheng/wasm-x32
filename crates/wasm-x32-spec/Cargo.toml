@@ -1,0 +1,12 @@
+[package]
+name = "wasm-x32-spec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wast = "251"
+wasm-x32-frontend = { path = "../wasm-x32-frontend" }
+wasm-x32-baseline = { path = "../wasm-x32-baseline" }
+wasm-x32-runtime = { path = "../wasm-x32-runtime" }
+wasm-x32-simdutf = { path = "../wasm-x32-simdutf" }

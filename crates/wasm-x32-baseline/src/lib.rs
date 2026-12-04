@@ -917,11 +917,19 @@ pub fn compile_function(
                 a.push(Gpr::Rax);
             }
             0x6F => {
-                // i32.rem_s
+                // i32.rem_s (Wasm spec: INT32_MIN % -1 == 0, must not trap)
                 a.pop(Gpr::Rcx);
                 a.pop(Gpr::Rax);
+                let not_neg1 = a.create_label();
+                let done_l = a.create_label();
+                a.cmp_ri32(Gpr::Rcx, -1);
+                a.jcc(Cond::Ne, not_neg1);
+                a.xor_rr32(Gpr::Rdx, Gpr::Rdx);
+                a.jmp(done_l);
+                a.bind_label(not_neg1);
                 a.cdq();
                 a.idiv32(Gpr::Rcx);
+                a.bind_label(done_l);
                 a.push(Gpr::Rdx);
             }
             0x70 => {
@@ -1002,11 +1010,20 @@ pub fn compile_function(
                 a.push(Gpr::Rax);
             }
             0x81 => {
-                // i64.rem_s
+                // i64.rem_s (Wasm spec: INT64_MIN % -1 == 0, must not trap)
                 a.pop(Gpr::Rcx);
                 a.pop(Gpr::Rax);
+                let not_neg1 = a.create_label();
+                let done_l = a.create_label();
+                a.mov_ri64(Gpr::R11, u64::MAX);
+                a.cmp_rr64(Gpr::Rcx, Gpr::R11);
+                a.jcc(Cond::Ne, not_neg1);
+                a.xor_rr32(Gpr::Rdx, Gpr::Rdx);
+                a.jmp(done_l);
+                a.bind_label(not_neg1);
                 a.cqo();
                 a.idiv64(Gpr::Rcx);
+                a.bind_label(done_l);
                 a.push(Gpr::Rdx);
             }
             0x82 => {
