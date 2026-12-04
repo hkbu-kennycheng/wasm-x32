@@ -862,9 +862,13 @@ pub fn compile_function(
                 a.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
                 match op {
                     0x61 => {
+                        // eq: ZF=1 && PF=0 (use jnp so PF is not clobbered by xor!)
                         a.setcc(Cond::E, Gpr::Rax);
-                        a.mov_ri32(Gpr::Rcx, 0);
-                        a.emit_u8(0x0F); a.emit_u8(0x4A); a.emit_u8(0xC1); // cmovp eax, ecx
+                        a.emit_u8(0x0F); a.emit_u8(0x8B); // jnp
+                        let p_off = a.pos(); a.emit_i32(0);
+                        a.xor_rr32(Gpr::Rax, Gpr::Rax);
+                        let rel = (a.pos() as isize - (p_off + 4) as isize) as i32;
+                        a.code[p_off..p_off + 4].copy_from_slice(&rel.to_le_bytes());
                     }
                     0x62 => {
                         a.setcc(Cond::Ne, Gpr::Rax);
