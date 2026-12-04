@@ -31,6 +31,34 @@ pub struct CompileOptions {
     pub poison_upper_bits: bool,
 }
 
+thread_local! {
+    static BENCH_START_HOOK: core::cell::Cell<Option<extern "C" fn()>> = const { core::cell::Cell::new(None) };
+    static BENCH_END_HOOK: core::cell::Cell<Option<extern "C" fn()>> = const { core::cell::Cell::new(None) };
+}
+
+/// Register thread-local callbacks invoked by Wasm `bench::start` and `bench::end` imports
+/// (used by the Sightglass `BenchApi` engine).
+pub fn set_bench_hooks(start: Option<extern "C" fn()>, end: Option<extern "C" fn()>) {
+    BENCH_START_HOOK.with(|h| h.set(start));
+    BENCH_END_HOOK.with(|h| h.set(end));
+}
+
+extern "C" fn wasm_x32_bench_start_trampoline() {
+    BENCH_START_HOOK.with(|h| {
+        if let Some(f) = h.get() {
+            f();
+        }
+    });
+}
+
+extern "C" fn wasm_x32_bench_end_trampoline() {
+    BENCH_END_HOOK.with(|h| {
+        if let Some(f) = h.get() {
+            f();
+        }
+    });
+}
+
 pub struct CompiledFunction {
     pub code: ExecutableCode,
     pub machine_code_len: usize,
@@ -169,13 +197,21 @@ pub fn compile_function(
         }
     }
 
-    // Check if any import is `env::utf8_validate` for direct JIT simdutf intrinsic lowering
+    // Resolve direct JIT intrinsic imports (`env::utf8_validate`, `bench::start`, `bench::end`)
     let mut utf8_validate_import: Option<u32> = None;
+    let mut bench_start_import: Option<u32> = None;
+    let mut bench_end_import: Option<u32> = None;
     let mut imp_fi = 0u32;
     for imp in &module.imports {
         if let ImportKind::Func(_) = imp.kind {
-            if module.name(imp.module) == "env" && module.name(imp.field) == "utf8_validate" {
+            let mname = module.name(imp.module);
+            let fname = module.name(imp.field);
+            if mname == "env" && fname == "utf8_validate" {
                 utf8_validate_import = Some(imp_fi);
+            } else if mname == "bench" && fname == "start" {
+                bench_start_import = Some(imp_fi);
+            } else if mname == "bench" && fname == "end" {
+                bench_end_import = Some(imp_fi);
             }
             imp_fi += 1;
         }
@@ -362,6 +398,16 @@ pub fn compile_function(
                     a.mov_ri32(Gpr::R11, 1);
                     a.and_rr32(Gpr::Rax, Gpr::R11);
                     a.push(Gpr::Rax);
+                } else if Some(target_fn) == bench_start_import {
+                    if a.used_vex {
+                        a.vzeroupper();
+                    }
+                    a.call_external(wasm_x32_bench_start_trampoline as *const () as usize);
+                } else if Some(target_fn) == bench_end_import {
+                    if a.used_vex {
+                        a.vzeroupper();
+                    }
+                    a.call_external(wasm_x32_bench_end_trampoline as *const () as usize);
                 } else {
                     return Err(format!("unsupported direct call target {}", target_fn));
                 }
@@ -431,6 +477,9 @@ pub fn compile_function(
             0x23 => {
                 // global.get
                 let idx = r.read_u32_leb()?;
+                #[cfg(target_pointer_width = "32")]
+                a.mov_rm32(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
+                #[cfg(target_pointer_width = "64")]
                 a.mov_rm64(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
                 a.mov_rm64(Gpr::Rax, Gpr::R11, (idx * 8) as i32);
                 a.push(Gpr::Rax);
@@ -439,6 +488,9 @@ pub fn compile_function(
                 // global.set
                 let idx = r.read_u32_leb()?;
                 a.pop(Gpr::Rax);
+                #[cfg(target_pointer_width = "32")]
+                a.mov_rm32(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
+                #[cfg(target_pointer_width = "64")]
                 a.mov_rm64(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
                 a.mov_mr64(Gpr::R11, (idx * 8) as i32, Gpr::Rax);
             }

@@ -20,6 +20,10 @@ jobs:
           cd crates/wasm-x32-simdutf/csrc
           sha256sum -c simdutf.sha256
 
+      - name: Generate Sightglass Wasm 2.0 + SIMD benchmark suite
+        shell: bash
+        run: python3 scripts/generate-sightglass-benchmarks.py
+
       - name: Run workspace unit & trap tests
         shell: bash
         run: cargo test --workspace -- --nocapture
@@ -27,6 +31,102 @@ jobs:
       - name: Run CLI differential, benchmark & VA soak suite
         shell: bash
         run: cargo run --release --bin wasm-x32-cli
+
+  sightglass:
+    name: Sightglass Benchmark, Verify & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout bytecodealliance/sightglass
+        uses: actions/checkout@v4
+        with:
+          repository: bytecodealliance/sightglass
+          path: third_party/sightglass
+          fetch-depth: 1
+
+      - name: Restore sightglass-cli cache
+        id: sightglass-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/sightglass/target/release/sightglass-cli
+          key: sightglass-cli-${{ runner.os }}-${{ hashFiles('third_party/sightglass/Cargo.lock') }}
+
+      - name: Build sightglass-cli
+        if: steps.sightglass-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cargo build --release --manifest-path third_party/sightglass/Cargo.toml -p sightglass-cli
+
+      - name: Generate Sightglass Wasm 2.0 + SIMD benchmarks
+        shell: bash
+        run: python3 scripts/generate-sightglass-benchmarks.py
+
+      - name: Build wasm-x32 Sightglass BenchApi engine (cdylib)
+        shell: bash
+        run: |
+          cargo build --release -p wasm-x32-sightglass
+          ls -lh target/release/libwasm_x32_sightglass.so
+
+      - name: Validate Sightglass benchmarks (wasm-x32 + upstream noop)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIGHTGLASS=third_party/sightglass/target/release/sightglass-cli
+          for f in benchmarks/sightglass/*.wasm; do
+            echo "Validating ${f}..."
+            "${SIGHTGLASS}" validate "${f}"
+          done
+          echo "Validating upstream sightglass noop benchmark..."
+          "${SIGHTGLASS}" validate third_party/sightglass/benchmarks/noop/benchmark.wasm
+
+      - name: Benchmark & verify wasm-x32 suite with Sightglass
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIGHTGLASS=third_party/sightglass/target/release/sightglass-cli
+          "${SIGHTGLASS}" benchmark \
+            --engine target/release/libwasm_x32_sightglass.so \
+            --name wasm-x32-tier1 \
+            --measure cycles \
+            --iters 10 \
+            -- benchmarks/sightglass/wasm-x32.suite
+
+      - name: Differential A/B Sightglass benchmark (default vs poison-upper-bits)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIGHTGLASS=third_party/sightglass/target/release/sightglass-cli
+          "${SIGHTGLASS}" benchmark \
+            --engine target/release/libwasm_x32_sightglass.so --engine-flags "default" --name wasm-x32-default \
+            --engine target/release/libwasm_x32_sightglass.so --engine-flags "poison-upper-bits" --name wasm-x32-poison \
+            --measure cycles \
+            --iters 10 \
+            --show-insignificant \
+            -- benchmarks/sightglass/sum-loop.wasm
+
+      - name: Export raw Sightglass JSON benchmark results
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIGHTGLASS=third_party/sightglass/target/release/sightglass-cli
+          "${SIGHTGLASS}" benchmark \
+            --engine target/release/libwasm_x32_sightglass.so \
+            --name wasm-x32-tier1 \
+            --measure cycles \
+            --iters 5 \
+            --raw \
+            --output-format json \
+            --output-file sightglass-results.json \
+            -- benchmarks/sightglass/wasm-x32.suite
+          head -n 30 sightglass-results.json
+
+      - name: Upload Sightglass benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: sightglass-results
+          path: sightglass-results.json
 
   test-x32:
     name: Test & Benchmark (linux-x32 QEMU)
@@ -61,7 +161,11 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Cross-compile workspace tests & CLI for x86_64-unknown-linux-gnux32
+      - name: Generate Sightglass Wasm 2.0 + SIMD benchmarks
+        shell: bash
+        run: python3 scripts/generate-sightglass-benchmarks.py
+
+      - name: Cross-compile workspace tests, CLI & Sightglass engine for x86_64-unknown-linux-gnux32
         shell: bash
         run: |
           set -euo pipefail
@@ -84,7 +188,9 @@ jobs:
           ' > .x32-test-bins.txt
           cat .x32-test-bins.txt
           cargo build --release --target x86_64-unknown-linux-gnux32 --bin wasm-x32-cli
+          cargo build --release --target x86_64-unknown-linux-gnux32 -p wasm-x32-sightglass
           file target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli
+          file target/x86_64-unknown-linux-gnux32/release/libwasm_x32_sightglass.so
 
       - name: Restore QEMU x32 VM cache
         id: vm-cache
@@ -107,10 +213,11 @@ jobs:
           uname -a
           if command -v file >/dev/null 2>&1; then
             file /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli
+            file /cork/target/x86_64-unknown-linux-gnux32/release/libwasm_x32_sightglass.so
           fi
           ldd /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli || true
 
-          echo "=== Running x32 unit & trap test binaries ==="
+          echo "=== Running x32 unit, trap & Sightglass BenchApi test binaries ==="
           ran=0
           while IFS= read -r rel; do
             [ -n "${rel}" ] || continue
