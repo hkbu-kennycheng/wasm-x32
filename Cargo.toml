@@ -8,6 +8,8 @@ members = [
   "crates/wasm-x32-baseline",
   "crates/wasm-x32-opt",
   "crates/wasm-x32-wasi",
+  "crates/wasm-x32-sightglass",
+  "crates/wasm-x32-spec",
   "crates/wasm-x32-cli",
 ]
 

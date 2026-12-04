@@ -31,6 +31,34 @@ pub struct CompileOptions {
     pub poison_upper_bits: bool,
 }
 
+thread_local! {
+    static BENCH_START_HOOK: core::cell::Cell<Option<extern "C" fn()>> = const { core::cell::Cell::new(None) };
+    static BENCH_END_HOOK: core::cell::Cell<Option<extern "C" fn()>> = const { core::cell::Cell::new(None) };
+}
+
+/// Register thread-local callbacks invoked by Wasm `bench::start` and `bench::end` imports
+/// (used by the Sightglass `BenchApi` engine).
+pub fn set_bench_hooks(start: Option<extern "C" fn()>, end: Option<extern "C" fn()>) {
+    BENCH_START_HOOK.with(|h| h.set(start));
+    BENCH_END_HOOK.with(|h| h.set(end));
+}
+
+extern "C" fn wasm_x32_bench_start_trampoline() {
+    BENCH_START_HOOK.with(|h| {
+        if let Some(f) = h.get() {
+            f();
+        }
+    });
+}
+
+extern "C" fn wasm_x32_bench_end_trampoline() {
+    BENCH_END_HOOK.with(|h| {
+        if let Some(f) = h.get() {
+            f();
+        }
+    });
+}
+
 pub struct CompiledFunction {
     pub code: ExecutableCode,
     pub machine_code_len: usize,
@@ -169,13 +197,21 @@ pub fn compile_function(
         }
     }
 
-    // Check if any import is `env::utf8_validate` for direct JIT simdutf intrinsic lowering
+    // Resolve direct JIT intrinsic imports (`env::utf8_validate`, `bench::start`, `bench::end`)
     let mut utf8_validate_import: Option<u32> = None;
+    let mut bench_start_import: Option<u32> = None;
+    let mut bench_end_import: Option<u32> = None;
     let mut imp_fi = 0u32;
     for imp in &module.imports {
         if let ImportKind::Func(_) = imp.kind {
-            if module.name(imp.module) == "env" && module.name(imp.field) == "utf8_validate" {
+            let mname = module.name(imp.module);
+            let fname = module.name(imp.field);
+            if mname == "env" && fname == "utf8_validate" {
                 utf8_validate_import = Some(imp_fi);
+            } else if mname == "bench" && fname == "start" {
+                bench_start_import = Some(imp_fi);
+            } else if mname == "bench" && fname == "end" {
+                bench_end_import = Some(imp_fi);
             }
             imp_fi += 1;
         }
@@ -362,13 +398,63 @@ pub fn compile_function(
                     a.mov_ri32(Gpr::R11, 1);
                     a.and_rr32(Gpr::Rax, Gpr::R11);
                     a.push(Gpr::Rax);
+                } else if Some(target_fn) == bench_start_import {
+                    if a.used_vex {
+                        a.vzeroupper();
+                    }
+                    a.call_external(wasm_x32_bench_start_trampoline as *const () as usize);
+                } else if Some(target_fn) == bench_end_import {
+                    if a.used_vex {
+                        a.vzeroupper();
+                    }
+                    a.call_external(wasm_x32_bench_end_trampoline as *const () as usize);
                 } else {
                     return Err(format!("unsupported direct call target {}", target_fn));
                 }
             }
+            0x0E => {
+                // br_table vec(labelidx) default_labelidx
+                let count = r.read_u32_leb()?;
+                let mut targets = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    targets.push(r.read_u32_leb()? as usize);
+                }
+                let default_depth = r.read_u32_leb()? as usize;
+                let resolve_target = |depth: usize| -> Label {
+                    let idx = ctrl.len().saturating_sub(1 + depth);
+                    match ctrl[idx].kind {
+                        BlockKind::Loop => ctrl[idx].start_label,
+                        _ => ctrl[idx].end_label,
+                    }
+                };
+                a.pop(Gpr::Rax);
+                for (i, &d) in targets.iter().enumerate() {
+                    let next_chk = a.create_label();
+                    a.cmp_ri32(Gpr::Rax, i as i32);
+                    a.jcc(Cond::Ne, next_chk);
+                    a.jmp(resolve_target(d));
+                    a.bind_label(next_chk);
+                }
+                a.jmp(resolve_target(default_depth));
+            }
             0x1A => {
                 // drop
                 a.pop(Gpr::Rax);
+            }
+            0x1B | 0x1C => {
+                // select / typed select: pops cond, val2, val1 -> pushes cond ? val1 : val2
+                if op == 0x1C {
+                    let n = r.read_u32_leb()?;
+                    for _ in 0..n {
+                        let _ = r.read_u8()?;
+                    }
+                }
+                a.pop(Gpr::Rdx); // cond
+                a.pop(Gpr::Rcx); // val2
+                a.pop(Gpr::Rax); // val1
+                a.test_rr32(Gpr::Rdx, Gpr::Rdx);
+                a.cmovcc64(Cond::E, Gpr::Rax, Gpr::Rcx);
+                a.push(Gpr::Rax);
             }
             0x20 => {
                 // local.get
@@ -391,6 +477,9 @@ pub fn compile_function(
             0x23 => {
                 // global.get
                 let idx = r.read_u32_leb()?;
+                #[cfg(target_pointer_width = "32")]
+                a.mov_rm32(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
+                #[cfg(target_pointer_width = "64")]
                 a.mov_rm64(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
                 a.mov_rm64(Gpr::Rax, Gpr::R11, (idx * 8) as i32);
                 a.push(Gpr::Rax);
@@ -399,6 +488,9 @@ pub fn compile_function(
                 // global.set
                 let idx = r.read_u32_leb()?;
                 a.pop(Gpr::Rax);
+                #[cfg(target_pointer_width = "32")]
+                a.mov_rm32(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
+                #[cfg(target_pointer_width = "64")]
                 a.mov_rm64(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
                 a.mov_mr64(Gpr::R11, (idx * 8) as i32, Gpr::Rax);
             }
@@ -448,8 +540,56 @@ pub fn compile_function(
                 need_oob_stub = true;
                 a.mov_mr32_idx(Gpr::R14, Gpr::R11, offset as i32, Gpr::Rax);
             }
-            0x37 => {
-                // i64.store
+            0x2A => {
+                // f32.load (same 32-bit bit pattern load as i32.load)
+                let _align = r.read_u32_leb()?;
+                let offset = r.read_u32_leb()?;
+                a.pop(Gpr::R11);
+                a.mov_rr32(Gpr::R11, Gpr::R11);
+                a.cmp_rr32(Gpr::R11, Gpr::R15);
+                a.jcc(Cond::Ae, trap_oob);
+                need_oob_stub = true;
+                a.mov_rm32_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32);
+                a.push(Gpr::Rax);
+            }
+            0x2B => {
+                // f64.load
+                let _align = r.read_u32_leb()?;
+                let offset = r.read_u32_leb()?;
+                a.pop(Gpr::R11);
+                a.mov_rr32(Gpr::R11, Gpr::R11);
+                a.cmp_rr32(Gpr::R11, Gpr::R15);
+                a.jcc(Cond::Ae, trap_oob);
+                need_oob_stub = true;
+                a.mov_rm64_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32);
+                a.push(Gpr::Rax);
+            }
+            0x2C..=0x35 => {
+                // Sub-word loads: load8_s/u, load16_s/u, load32_s/u
+                let _align = r.read_u32_leb()?;
+                let offset = r.read_u32_leb()?;
+                a.pop(Gpr::R11);
+                a.mov_rr32(Gpr::R11, Gpr::R11);
+                a.cmp_rr32(Gpr::R11, Gpr::R15);
+                a.jcc(Cond::Ae, trap_oob);
+                need_oob_stub = true;
+                match op {
+                    0x2C => a.movsx32_rm8_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32),
+                    0x2D => a.movzx_rm8_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32, false),
+                    0x2E => a.movsx32_rm16_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32),
+                    0x2F => a.movzx_rm16_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32, false),
+                    0x30 => a.movzx_rm8_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32, true),
+                    0x31 => a.movzx_rm8_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32, false),
+                    0x32 => a.movzx_rm16_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32, true),
+                    0x33 => a.movzx_rm16_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32, false),
+                    0x34 => a.movsxd_rm32_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32),
+                    0x35 => a.mov_rm32_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32),
+                    _ => unreachable!(),
+                }
+                a.push(Gpr::Rax);
+            }
+            0x37 | 0x39 => {
+                // i64.store / f64.store
                 let _align = r.read_u32_leb()?;
                 let offset = r.read_u32_leb()?;
                 a.pop(Gpr::Rax);
@@ -459,6 +599,43 @@ pub fn compile_function(
                 a.jcc(Cond::Ae, trap_oob);
                 need_oob_stub = true;
                 a.mov_mr64_idx(Gpr::R14, Gpr::R11, offset as i32, Gpr::Rax);
+            }
+            0x38 => {
+                // f32.store
+                let _align = r.read_u32_leb()?;
+                let offset = r.read_u32_leb()?;
+                a.pop(Gpr::Rax);
+                a.pop(Gpr::R11);
+                a.mov_rr32(Gpr::R11, Gpr::R11);
+                a.cmp_rr32(Gpr::R11, Gpr::R15);
+                a.jcc(Cond::Ae, trap_oob);
+                need_oob_stub = true;
+                a.mov_mr32_idx(Gpr::R14, Gpr::R11, offset as i32, Gpr::Rax);
+            }
+            0x3A..=0x3E => {
+                // Sub-word stores: store8 / store16 / store32
+                let _align = r.read_u32_leb()?;
+                let offset = r.read_u32_leb()?;
+                a.pop(Gpr::Rax);
+                a.pop(Gpr::R11);
+                a.mov_rr32(Gpr::R11, Gpr::R11);
+                a.cmp_rr32(Gpr::R11, Gpr::R15);
+                a.jcc(Cond::Ae, trap_oob);
+                need_oob_stub = true;
+                match op {
+                    0x3A | 0x3C => a.mov_mr8_idx(Gpr::R14, Gpr::R11, offset as i32, Gpr::Rax),
+                    0x3B | 0x3D => a.mov_mr16_idx(Gpr::R14, Gpr::R11, offset as i32, Gpr::Rax),
+                    0x3E => a.mov_mr32_idx(Gpr::R14, Gpr::R11, offset as i32, Gpr::Rax),
+                    _ => unreachable!(),
+                }
+            }
+            0x3F => {
+                // memory.size -> r15 >> 16
+                let _mem_idx = r.read_u32_leb()?;
+                a.mov_rr32(Gpr::Rax, Gpr::R15);
+                a.mov_ri32(Gpr::Rcx, 16);
+                a.shr_cl32(Gpr::Rax);
+                a.push(Gpr::Rax);
             }
             0x41 => {
                 // i32.const
@@ -600,12 +777,389 @@ pub fn compile_function(
                 a.imul_rr64(Gpr::Rax, Gpr::Rcx);
                 a.push(Gpr::Rax);
             }
+            0x43 => {
+                // f32.const
+                let bits = u32::from_le_bytes(r.read_bytes(4)?.try_into().unwrap());
+                a.mov_ri32(Gpr::Rax, bits as i32);
+                a.push(Gpr::Rax);
+            }
+            0x44 => {
+                // f64.const
+                let bits = u64::from_le_bytes(r.read_bytes(8)?.try_into().unwrap());
+                a.mov_ri64(Gpr::Rax, bits);
+                a.push(Gpr::Rax);
+            }
+            0x50 => {
+                // i64.eqz
+                a.pop(Gpr::Rax);
+                a.xor_rr32(Gpr::Rcx, Gpr::Rcx);
+                a.cmp_rr64(Gpr::Rax, Gpr::Rcx);
+                a.setcc(Cond::E, Gpr::Rax);
+                a.push(Gpr::Rax);
+            }
+            0x51..=0x5A => {
+                // i64 comparisons
+                let cond = match op {
+                    0x51 => Cond::E,
+                    0x52 => Cond::Ne,
+                    0x53 => Cond::L,
+                    0x54 => Cond::B,
+                    0x55 => Cond::G,
+                    0x56 => Cond::A,
+                    0x57 => Cond::Le,
+                    0x58 => Cond::Be,
+                    0x59 => Cond::Ge,
+                    0x5A => Cond::Ae,
+                    _ => unreachable!(),
+                };
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                a.cmp_rr64(Gpr::Rax, Gpr::Rcx);
+                a.setcc(cond, Gpr::Rax);
+                a.push(Gpr::Rax);
+            }
+            0x5B..=0x60 => {
+                // f32 comparisons (eq, ne, lt, gt, le, ge)
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                a.movd_xmm_gpr(Xmm::Xmm0, Gpr::Rax);
+                a.movd_xmm_gpr(Xmm::Xmm1, Gpr::Rcx);
+                a.ucomiss(Xmm::Xmm0, Xmm::Xmm1);
+                let done = a.create_label();
+                match op {
+                    0x5B => {
+                        // eq: ZF=1 && PF=0
+                        a.setcc(Cond::E, Gpr::Rax);
+                        let not_nan = a.create_label();
+                        a.emit_u8(0x0F); a.emit_u8(0x8B); // jnp
+                        let p_off = a.pos(); a.emit_i32(0);
+                        a.xor_rr32(Gpr::Rax, Gpr::Rax);
+                        let rel = (a.pos() as isize - (p_off + 4) as isize) as i32;
+                        a.code[p_off..p_off + 4].copy_from_slice(&rel.to_le_bytes());
+                        a.bind_label(not_nan);
+                    }
+                    0x5C => {
+                        // ne: ZF=0 || PF=1
+                        a.setcc(Cond::Ne, Gpr::Rax);
+                        a.mov_ri32(Gpr::Rcx, 1);
+                        a.emit_u8(0x0F); a.emit_u8(0x4A); a.emit_u8(0xC1); // cmovp eax, ecx
+                    }
+                    0x5D => { a.ucomiss(Xmm::Xmm1, Xmm::Xmm0); a.setcc(Cond::A, Gpr::Rax); }
+                    0x5E => a.setcc(Cond::A, Gpr::Rax),
+                    0x5F => { a.ucomiss(Xmm::Xmm1, Xmm::Xmm0); a.setcc(Cond::Ae, Gpr::Rax); }
+                    0x60 => a.setcc(Cond::Ae, Gpr::Rax),
+                    _ => unreachable!(),
+                }
+                a.bind_label(done);
+                a.push(Gpr::Rax);
+            }
+            0x61..=0x66 => {
+                // f64 comparisons (eq, ne, lt, gt, le, ge)
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                a.movq_xmm_gpr(Xmm::Xmm0, Gpr::Rax);
+                a.movq_xmm_gpr(Xmm::Xmm1, Gpr::Rcx);
+                a.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+                match op {
+                    0x61 => {
+                        a.setcc(Cond::E, Gpr::Rax);
+                        a.mov_ri32(Gpr::Rcx, 0);
+                        a.emit_u8(0x0F); a.emit_u8(0x4A); a.emit_u8(0xC1); // cmovp eax, ecx
+                    }
+                    0x62 => {
+                        a.setcc(Cond::Ne, Gpr::Rax);
+                        a.mov_ri32(Gpr::Rcx, 1);
+                        a.emit_u8(0x0F); a.emit_u8(0x4A); a.emit_u8(0xC1); // cmovp eax, ecx
+                    }
+                    0x63 => { a.ucomisd(Xmm::Xmm1, Xmm::Xmm0); a.setcc(Cond::A, Gpr::Rax); }
+                    0x64 => a.setcc(Cond::A, Gpr::Rax),
+                    0x65 => { a.ucomisd(Xmm::Xmm1, Xmm::Xmm0); a.setcc(Cond::Ae, Gpr::Rax); }
+                    0x66 => a.setcc(Cond::Ae, Gpr::Rax),
+                    _ => unreachable!(),
+                }
+                a.push(Gpr::Rax);
+            }
+            0x67 => {
+                // i32.clz (bsr + xor 31; 32 if 0)
+                a.pop(Gpr::Rcx);
+                let zero_l = a.create_label();
+                let done_l = a.create_label();
+                a.test_rr32(Gpr::Rcx, Gpr::Rcx);
+                a.jcc(Cond::E, zero_l);
+                a.bsr32(Gpr::Rax, Gpr::Rcx);
+                a.mov_ri32(Gpr::Rcx, 31);
+                a.sub_rr32(Gpr::Rcx, Gpr::Rax);
+                a.mov_rr32(Gpr::Rax, Gpr::Rcx);
+                a.jmp(done_l);
+                a.bind_label(zero_l);
+                a.mov_ri32(Gpr::Rax, 32);
+                a.bind_label(done_l);
+                a.push(Gpr::Rax);
+            }
+            0x68 => {
+                // i32.ctz
+                a.pop(Gpr::Rcx);
+                let zero_l = a.create_label();
+                let done_l = a.create_label();
+                a.test_rr32(Gpr::Rcx, Gpr::Rcx);
+                a.jcc(Cond::E, zero_l);
+                a.bsf32(Gpr::Rax, Gpr::Rcx);
+                a.jmp(done_l);
+                a.bind_label(zero_l);
+                a.mov_ri32(Gpr::Rax, 32);
+                a.bind_label(done_l);
+                a.push(Gpr::Rax);
+            }
+            0x69 => {
+                // i32.popcnt
+                a.pop(Gpr::Rcx);
+                a.popcnt32(Gpr::Rax, Gpr::Rcx);
+                a.push(Gpr::Rax);
+            }
+            0x6F => {
+                // i32.rem_s (Wasm spec: INT32_MIN % -1 == 0, must not trap)
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                let not_neg1 = a.create_label();
+                let done_l = a.create_label();
+                a.cmp_ri32(Gpr::Rcx, -1);
+                a.jcc(Cond::Ne, not_neg1);
+                a.xor_rr32(Gpr::Rdx, Gpr::Rdx);
+                a.jmp(done_l);
+                a.bind_label(not_neg1);
+                a.cdq();
+                a.idiv32(Gpr::Rcx);
+                a.bind_label(done_l);
+                a.push(Gpr::Rdx);
+            }
+            0x70 => {
+                // i32.rem_u
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                a.xor_rr32(Gpr::Rdx, Gpr::Rdx);
+                a.div32(Gpr::Rcx);
+                a.push(Gpr::Rdx);
+            }
+            0x77 => {
+                // i32.rotl
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                a.rol_cl32(Gpr::Rax);
+                a.push(Gpr::Rax);
+            }
+            0x78 => {
+                // i32.rotr
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                a.ror_cl32(Gpr::Rax);
+                a.push(Gpr::Rax);
+            }
+            0x79 => {
+                // i64.clz
+                a.pop(Gpr::Rcx);
+                let zero_l = a.create_label();
+                let done_l = a.create_label();
+                a.xor_rr32(Gpr::Rax, Gpr::Rax);
+                a.cmp_rr64(Gpr::Rcx, Gpr::Rax);
+                a.jcc(Cond::E, zero_l);
+                a.bsr64(Gpr::Rax, Gpr::Rcx);
+                a.mov_ri32(Gpr::Rcx, 63);
+                a.sub_rr32(Gpr::Rcx, Gpr::Rax);
+                a.mov_rr32(Gpr::Rax, Gpr::Rcx);
+                a.jmp(done_l);
+                a.bind_label(zero_l);
+                a.mov_ri32(Gpr::Rax, 64);
+                a.bind_label(done_l);
+                a.push(Gpr::Rax);
+            }
+            0x7A => {
+                // i64.ctz
+                a.pop(Gpr::Rcx);
+                let zero_l = a.create_label();
+                let done_l = a.create_label();
+                a.xor_rr32(Gpr::Rax, Gpr::Rax);
+                a.cmp_rr64(Gpr::Rcx, Gpr::Rax);
+                a.jcc(Cond::E, zero_l);
+                a.bsf64(Gpr::Rax, Gpr::Rcx);
+                a.jmp(done_l);
+                a.bind_label(zero_l);
+                a.mov_ri32(Gpr::Rax, 64);
+                a.bind_label(done_l);
+                a.push(Gpr::Rax);
+            }
+            0x7B => {
+                // i64.popcnt
+                a.pop(Gpr::Rcx);
+                a.popcnt64(Gpr::Rax, Gpr::Rcx);
+                a.push(Gpr::Rax);
+            }
+            0x7F => {
+                // i64.div_s
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                a.cqo();
+                a.idiv64(Gpr::Rcx);
+                a.push(Gpr::Rax);
+            }
+            0x80 => {
+                // i64.div_u
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                a.xor_rr32(Gpr::Rdx, Gpr::Rdx);
+                a.div64(Gpr::Rcx);
+                a.push(Gpr::Rax);
+            }
+            0x81 => {
+                // i64.rem_s (Wasm spec: INT64_MIN % -1 == 0, must not trap)
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                let not_neg1 = a.create_label();
+                let done_l = a.create_label();
+                a.mov_ri64(Gpr::R11, u64::MAX);
+                a.cmp_rr64(Gpr::Rcx, Gpr::R11);
+                a.jcc(Cond::Ne, not_neg1);
+                a.xor_rr32(Gpr::Rdx, Gpr::Rdx);
+                a.jmp(done_l);
+                a.bind_label(not_neg1);
+                a.cqo();
+                a.idiv64(Gpr::Rcx);
+                a.bind_label(done_l);
+                a.push(Gpr::Rdx);
+            }
+            0x82 => {
+                // i64.rem_u
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                a.xor_rr32(Gpr::Rdx, Gpr::Rdx);
+                a.div64(Gpr::Rcx);
+                a.push(Gpr::Rdx);
+            }
+            0x83 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.and_rr64(Gpr::Rax, Gpr::Rcx); a.push(Gpr::Rax); }
+            0x84 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.or_rr64(Gpr::Rax, Gpr::Rcx); a.push(Gpr::Rax); }
+            0x85 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.xor_rr64(Gpr::Rax, Gpr::Rcx); a.push(Gpr::Rax); }
+            0x86 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.shl_cl64(Gpr::Rax); a.push(Gpr::Rax); }
+            0x87 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.sar_cl64(Gpr::Rax); a.push(Gpr::Rax); }
+            0x88 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.shr_cl64(Gpr::Rax); a.push(Gpr::Rax); }
+            0x89 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.rol_cl64(Gpr::Rax); a.push(Gpr::Rax); }
+            0x8A => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.ror_cl64(Gpr::Rax); a.push(Gpr::Rax); }
+            0x8B => {
+                // f32.abs
+                a.pop(Gpr::Rax);
+                a.mov_ri32(Gpr::Rcx, 0x7FFF_FFFFu32 as i32);
+                a.and_rr32(Gpr::Rax, Gpr::Rcx);
+                a.push(Gpr::Rax);
+            }
+            0x8C => {
+                // f32.neg
+                a.pop(Gpr::Rax);
+                a.mov_ri32(Gpr::Rcx, 0x8000_0000u32 as i32);
+                a.xor_rr32(Gpr::Rax, Gpr::Rcx);
+                a.push(Gpr::Rax);
+            }
+            0x91 => {
+                // f32.sqrt
+                a.pop(Gpr::Rax);
+                a.movd_xmm_gpr(Xmm::Xmm0, Gpr::Rax);
+                a.sse_ss_rr(0x51, Xmm::Xmm0, Xmm::Xmm0);
+                a.movd_gpr_xmm(Gpr::Rax, Xmm::Xmm0);
+                a.push(Gpr::Rax);
+            }
+            0x92..=0x97 => {
+                // f32 add/sub/mul/div/min/max
+                let sse_op = match op {
+                    0x92 => 0x58,
+                    0x93 => 0x5C,
+                    0x94 => 0x59,
+                    0x95 => 0x5E,
+                    0x96 => 0x5D,
+                    0x97 => 0x5F,
+                    _ => unreachable!(),
+                };
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                a.movd_xmm_gpr(Xmm::Xmm0, Gpr::Rax);
+                a.movd_xmm_gpr(Xmm::Xmm1, Gpr::Rcx);
+                a.sse_ss_rr(sse_op, Xmm::Xmm0, Xmm::Xmm1);
+                a.movd_gpr_xmm(Gpr::Rax, Xmm::Xmm0);
+                a.push(Gpr::Rax);
+            }
+            0x99 => {
+                // f64.abs
+                a.pop(Gpr::Rax);
+                a.mov_ri64(Gpr::Rcx, 0x7FFF_FFFF_FFFF_FFFFu64);
+                a.and_rr64(Gpr::Rax, Gpr::Rcx);
+                a.push(Gpr::Rax);
+            }
+            0x9A => {
+                // f64.neg
+                a.pop(Gpr::Rax);
+                a.mov_ri64(Gpr::Rcx, 0x8000_0000_0000_0000u64);
+                a.xor_rr64(Gpr::Rax, Gpr::Rcx);
+                a.push(Gpr::Rax);
+            }
+            0x9F => {
+                // f64.sqrt
+                a.pop(Gpr::Rax);
+                a.movq_xmm_gpr(Xmm::Xmm0, Gpr::Rax);
+                a.sse_sd_rr(0x51, Xmm::Xmm0, Xmm::Xmm0);
+                a.movq_gpr_xmm(Gpr::Rax, Xmm::Xmm0);
+                a.push(Gpr::Rax);
+            }
+            0xA0..=0xA5 => {
+                // f64 add/sub/mul/div/min/max
+                let sse_op = match op {
+                    0xA0 => 0x58,
+                    0xA1 => 0x5C,
+                    0xA2 => 0x59,
+                    0xA3 => 0x5E,
+                    0xA4 => 0x5D,
+                    0xA5 => 0x5F,
+                    _ => unreachable!(),
+                };
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                a.movq_xmm_gpr(Xmm::Xmm0, Gpr::Rax);
+                a.movq_xmm_gpr(Xmm::Xmm1, Gpr::Rcx);
+                a.sse_sd_rr(sse_op, Xmm::Xmm0, Xmm::Xmm1);
+                a.movq_gpr_xmm(Gpr::Rax, Xmm::Xmm0);
+                a.push(Gpr::Rax);
+            }
+            0xA7 => {
+                // i32.wrap_i64
+                a.pop(Gpr::Rax);
+                a.mov_rr32(Gpr::Rax, Gpr::Rax);
+                a.push(Gpr::Rax);
+            }
+            0xA8 => { a.pop(Gpr::Rax); a.movd_xmm_gpr(Xmm::Xmm0, Gpr::Rax); a.cvttss2si(Gpr::Rax, Xmm::Xmm0, false); a.push(Gpr::Rax); }
+            0xAA => { a.pop(Gpr::Rax); a.movq_xmm_gpr(Xmm::Xmm0, Gpr::Rax); a.cvttsd2si(Gpr::Rax, Xmm::Xmm0, false); a.push(Gpr::Rax); }
+            0xAC => {
+                // i64.extend_i32_s
+                a.pop(Gpr::Rax);
+                a.movsxd_r64_r32(Gpr::Rax, Gpr::Rax);
+                a.push(Gpr::Rax);
+            }
             0xAD => {
                 // i64.extend_i32_u: 32-bit mov zero-extends into 64-bit register
                 a.pop(Gpr::Rax);
                 a.mov_rr32(Gpr::Rax, Gpr::Rax);
                 a.push(Gpr::Rax);
             }
+            0xAE => { a.pop(Gpr::Rax); a.movd_xmm_gpr(Xmm::Xmm0, Gpr::Rax); a.cvttss2si(Gpr::Rax, Xmm::Xmm0, true); a.push(Gpr::Rax); }
+            0xB0 => { a.pop(Gpr::Rax); a.movq_xmm_gpr(Xmm::Xmm0, Gpr::Rax); a.cvttsd2si(Gpr::Rax, Xmm::Xmm0, true); a.push(Gpr::Rax); }
+            0xB2 => { a.pop(Gpr::Rax); a.cvtsi2ss(Xmm::Xmm0, Gpr::Rax, false); a.movd_gpr_xmm(Gpr::Rax, Xmm::Xmm0); a.push(Gpr::Rax); }
+            0xB4 => { a.pop(Gpr::Rax); a.cvtsi2ss(Xmm::Xmm0, Gpr::Rax, true); a.movd_gpr_xmm(Gpr::Rax, Xmm::Xmm0); a.push(Gpr::Rax); }
+            0xB6 => { a.pop(Gpr::Rax); a.movq_xmm_gpr(Xmm::Xmm0, Gpr::Rax); a.cvtsd2ss(Xmm::Xmm0, Xmm::Xmm0); a.movd_gpr_xmm(Gpr::Rax, Xmm::Xmm0); a.push(Gpr::Rax); }
+            0xB7 => { a.pop(Gpr::Rax); a.cvtsi2sd(Xmm::Xmm0, Gpr::Rax, false); a.movq_gpr_xmm(Gpr::Rax, Xmm::Xmm0); a.push(Gpr::Rax); }
+            0xB9 => { a.pop(Gpr::Rax); a.cvtsi2sd(Xmm::Xmm0, Gpr::Rax, true); a.movq_gpr_xmm(Gpr::Rax, Xmm::Xmm0); a.push(Gpr::Rax); }
+            0xBB => { a.pop(Gpr::Rax); a.movd_xmm_gpr(Xmm::Xmm0, Gpr::Rax); a.cvtss2sd(Xmm::Xmm0, Xmm::Xmm0); a.movq_gpr_xmm(Gpr::Rax, Xmm::Xmm0); a.push(Gpr::Rax); }
+            0xBC..=0xBF => {
+                // reinterpret_f32/f64/i32/i64 — no-op on unified 64-bit stack slots
+            }
+            0xC0 => { a.pop(Gpr::Rax); a.movsx_r32_r8(Gpr::Rax, Gpr::Rax); a.push(Gpr::Rax); }
+            0xC1 => { a.pop(Gpr::Rax); a.movsx_r32_r16(Gpr::Rax, Gpr::Rax); a.push(Gpr::Rax); }
+            0xC2 => { a.pop(Gpr::Rax); a.movsx_r64_r8(Gpr::Rax, Gpr::Rax); a.push(Gpr::Rax); }
+            0xC3 => { a.pop(Gpr::Rax); a.movsx_r64_r16(Gpr::Rax, Gpr::Rax); a.push(Gpr::Rax); }
+            0xC4 => { a.pop(Gpr::Rax); a.movsxd_r64_r32(Gpr::Rax, Gpr::Rax); a.push(Gpr::Rax); }
             0xFD => {
                 // SIMD128 prefix
                 let simd_op = r.read_u32_leb()?;
@@ -705,6 +1259,27 @@ pub fn compile_function(
                         let rhs = xmm_reg(xmm_depth);
                         let lhs = xmm_reg(xmm_depth - 1);
                         a.mulps(lhs, rhs);
+                    }
+                    78 => {
+                        // v128.and
+                        xmm_depth = xmm_depth.saturating_sub(1);
+                        let rhs = xmm_reg(xmm_depth);
+                        let lhs = xmm_reg(xmm_depth - 1);
+                        a.pand(lhs, rhs);
+                    }
+                    80 => {
+                        // v128.or
+                        xmm_depth = xmm_depth.saturating_sub(1);
+                        let rhs = xmm_reg(xmm_depth);
+                        let lhs = xmm_reg(xmm_depth - 1);
+                        a.por(lhs, rhs);
+                    }
+                    81 => {
+                        // v128.xor
+                        xmm_depth = xmm_depth.saturating_sub(1);
+                        let rhs = xmm_reg(xmm_depth);
+                        let lhs = xmm_reg(xmm_depth - 1);
+                        a.pxor(lhs, rhs);
                     }
                     other => return Err(format!("unsupported simd128 opcode 0xFD {}", other)),
                 }
@@ -888,5 +1463,102 @@ mod tests {
         let mut vmctx = VMContext::new(None, core::ptr::null_mut(), &tbl);
         let res = unsafe { invoke_jit_i64(cf.code.entry_ptr(), &mut vmctx, 0, 0) }.unwrap();
         assert_eq!(res as i32, 42);
+    }
+
+    fn run_single_fn(params: &[ValType], results: &[ValType], body: &[u8], arg0: i64, arg1: i64) -> Result<i64, TrapCode> {
+        let mut w = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        let vt_byte = |v: &ValType| match v {
+            ValType::I32 => 0x7F,
+            ValType::I64 => 0x7E,
+            ValType::F32 => 0x7D,
+            ValType::F64 => 0x7C,
+            ValType::V128 => 0x7B,
+            _ => 0x7F,
+        };
+        let mut tsec = vec![0x01, 0x60, params.len() as u8];
+        tsec.extend(params.iter().map(vt_byte));
+        tsec.push(results.len() as u8);
+        tsec.extend(results.iter().map(vt_byte));
+        w.push(0x01);
+        w.push(tsec.len() as u8);
+        w.extend_from_slice(&tsec);
+        w.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+        w.extend_from_slice(&[0x05, 0x03, 0x01, 0x00, 0x01]); // 1 page memory
+        w.extend_from_slice(&[0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00]);
+        w.push(0x0A);
+        w.push((2 + body.len()) as u8);
+        w.push(0x01);
+        w.push(body.len() as u8);
+        w.extend_from_slice(body);
+
+        let m = parse_module(&w).unwrap();
+        let cf = compile_function(&w, &m, FuncIdx(0), CompileOptions { poison_upper_bits: true }).unwrap();
+        let mem = LinearMemory::new(1, Some(1)).unwrap();
+        let tbl = SimdUtfHelperTable::resolve();
+        let mut vmctx = VMContext::new(Some(&mem), core::ptr::null_mut(), &tbl);
+        unsafe { invoke_jit_i64(cf.code.entry_ptr(), &mut vmctx, arg0, arg1) }
+    }
+
+    #[test]
+    fn wasm2_spec_opcodes_i32_i64_f32_f64_mem_control() {
+        // i32.clz(0x000F_0000) == 12
+        assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &[0x00, 0x20, 0x00, 0x67, 0x0B], 0x000F_0000, 0).unwrap() as i32, 12);
+        // i32.ctz(0x0008_0000) == 19
+        assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &[0x00, 0x20, 0x00, 0x68, 0x0B], 0x0008_0000, 0).unwrap() as i32, 19);
+        // i32.popcnt(0xF0F0_5555) == 16
+        assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &[0x00, 0x20, 0x00, 0x69, 0x0B], 0xF0F0_5555u32 as i64, 0).unwrap() as i32, 16);
+        // i32.rotl(0x8000_0001, 1) == 3
+        assert_eq!(run_single_fn(&[ValType::I32, ValType::I32], &[ValType::I32], &[0x00, 0x20, 0x00, 0x20, 0x01, 0x77, 0x0B], 0x8000_0001u32 as i64, 1).unwrap() as i32, 3);
+        // i32.extend8_s(0x80) == -128
+        assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &[0x00, 0x20, 0x00, 0xC0, 0x0B], 0x80, 0).unwrap() as i32, -128);
+
+        // i64.rem_s(-100, 7) == -2
+        assert_eq!(run_single_fn(&[ValType::I64, ValType::I64], &[ValType::I64], &[0x00, 0x20, 0x00, 0x20, 0x01, 0x81, 0x0B], -100, 7).unwrap(), -2);
+        // i64.gt_s(-1, -5) == 1
+        assert_eq!(run_single_fn(&[ValType::I64, ValType::I64], &[ValType::I32], &[0x00, 0x20, 0x00, 0x20, 0x01, 0x55, 0x0B], -1, -5).unwrap() as i32, 1);
+
+        // select(10, 20, 0) == 20, select(10, 20, 1) == 10
+        let sel_body = [0x00, 0x41, 10, 0x41, 20, 0x20, 0x00, 0x1B, 0x0B];
+        assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &sel_body, 0, 0).unwrap() as i32, 20);
+        assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &sel_body, 1, 0).unwrap() as i32, 10);
+
+        // br_table dispatch: 0->100, 1->200, default->300
+        let brt = [
+            0x00,
+            0x02, 0x40, // outer block (depth 2 -> default)
+              0x02, 0x40, // mid block (depth 1 -> case 1)
+                0x02, 0x40, // inner block (depth 0 -> case 0)
+                  0x20, 0x00,
+                  0x0E, 0x02, 0x00, 0x01, 0x02, // br_table [0, 1] default 2
+                0x0B,
+                0x41, 0xE4, 0x00, 0x0F, // return 100
+              0x0B,
+              0x41, 0xC8, 0x01, 0x0F, // return 200
+            0x0B,
+            0x41, 0xAC, 0x02, // 300
+            0x0B,
+        ];
+        assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &brt, 0, 0).unwrap() as i32, 100);
+        assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &brt, 1, 0).unwrap() as i32, 200);
+        assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &brt, 99, 0).unwrap() as i32, 300);
+
+        // f64.sqrt(9.0) + f64(3.5) -> i32.trunc_f64_s == 6
+        let mut f64_body = vec![0x00, 0x44];
+        f64_body.extend_from_slice(&9.0f64.to_le_bytes());
+        f64_body.push(0x9F); // f64.sqrt
+        f64_body.push(0x44);
+        f64_body.extend_from_slice(&3.5f64.to_le_bytes());
+        f64_body.extend_from_slice(&[0xA0, 0xAA, 0x0B]); // f64.add, i32.trunc_f64_s, end
+        assert_eq!(run_single_fn(&[], &[ValType::I32], &f64_body, 0, 0).unwrap() as i32, 6);
+
+        // memory.size == 1, i32.store8(0, 0xFE) + i32.load8_s(0) == -2
+        let mem_body = [
+            0x00,
+            0x41, 0x00, 0x41, 0xFE, 0x01, 0x3A, 0x00, 0x00, // i32.store8
+            0x41, 0x00, 0x2C, 0x00, 0x00,                   // i32.load8_s
+            0x3F, 0x00, 0x6A,                               // + memory.size -> -1
+            0x0B,
+        ];
+        assert_eq!(run_single_fn(&[], &[ValType::I32], &mem_body, 0, 0).unwrap() as i32, -1);
     }
 }

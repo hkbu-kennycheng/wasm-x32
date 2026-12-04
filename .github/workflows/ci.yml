@@ -20,6 +20,10 @@ jobs:
           cd crates/wasm-x32-simdutf/csrc
           sha256sum -c simdutf.sha256
 
+      - name: Generate Sightglass Wasm 2.0 + SIMD benchmark suite
+        shell: bash
+        run: python3 scripts/generate-sightglass-benchmarks.py
+
       - name: Run workspace unit & trap tests
         shell: bash
         run: cargo test --workspace -- --nocapture
@@ -27,3 +31,266 @@ jobs:
       - name: Run CLI differential, benchmark & VA soak suite
         shell: bash
         run: cargo run --release --bin wasm-x32-cli
+
+  spec-testsuite:
+    name: WebAssembly Spec Testsuite (WebAssembly/testsuite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout WebAssembly/testsuite
+        uses: actions/checkout@v4
+        with:
+          repository: WebAssembly/testsuite
+          path: third_party/testsuite
+          fetch-depth: 1
+
+      - name: Build wasm-x32-spec runner
+        shell: bash
+        run: cargo build --release -p wasm-x32-spec
+
+      - name: Run official WebAssembly spec testsuite
+        shell: bash
+        run: |
+          target/release/wasm-x32-spec \
+            --testsuite-dir third_party/testsuite \
+            --strict-files i32.wast,i64.wast,nop.wast,unreachable.wast \
+            --min-passed 500 \
+            --report testsuite-report.txt
+
+      - name: Upload WebAssembly testsuite report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webassembly-testsuite-report
+          path: testsuite-report.txt
+
+  sightglass:
+    name: Sightglass Benchmark, Verify & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout bytecodealliance/sightglass
+        uses: actions/checkout@v4
+        with:
+          repository: bytecodealliance/sightglass
+          path: third_party/sightglass
+          fetch-depth: 1
+
+      - name: Restore sightglass-cli cache
+        id: sightglass-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/sightglass/target/release/sightglass-cli
+          key: sightglass-cli-${{ runner.os }}-${{ hashFiles('third_party/sightglass/Cargo.lock') }}
+
+      - name: Build sightglass-cli
+        if: steps.sightglass-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cargo build --release --manifest-path third_party/sightglass/Cargo.toml -p sightglass-cli
+
+      - name: Generate Sightglass Wasm 2.0 + SIMD benchmarks
+        shell: bash
+        run: python3 scripts/generate-sightglass-benchmarks.py
+
+      - name: Build wasm-x32 Sightglass BenchApi engine (cdylib)
+        shell: bash
+        run: |
+          cargo build --release -p wasm-x32-sightglass
+          ls -lh target/release/libwasm_x32_sightglass.so
+
+      - name: Validate Sightglass benchmarks (wasm-x32 + upstream noop)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIGHTGLASS=third_party/sightglass/target/release/sightglass-cli
+          for f in benchmarks/sightglass/*.wasm; do
+            echo "Validating ${f}..."
+            "${SIGHTGLASS}" validate "${f}"
+          done
+          echo "Validating upstream sightglass noop benchmark..."
+          "${SIGHTGLASS}" validate third_party/sightglass/benchmarks/noop/benchmark.wasm
+
+      - name: Benchmark & verify wasm-x32 suite with Sightglass
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIGHTGLASS=third_party/sightglass/target/release/sightglass-cli
+          "${SIGHTGLASS}" benchmark \
+            --engine target/release/libwasm_x32_sightglass.so \
+            --name wasm-x32-tier1 \
+            --measure cycles \
+            --iters 10 \
+            -- benchmarks/sightglass/wasm-x32.suite
+
+      - name: Differential A/B Sightglass benchmark (default vs poison-upper-bits)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIGHTGLASS=third_party/sightglass/target/release/sightglass-cli
+          "${SIGHTGLASS}" benchmark \
+            --engine target/release/libwasm_x32_sightglass.so --engine-flags "default" --name wasm-x32-default \
+            --engine target/release/libwasm_x32_sightglass.so --engine-flags "poison-upper-bits" --name wasm-x32-poison \
+            --measure cycles \
+            --iters 10 \
+            --show-insignificant \
+            -- benchmarks/sightglass/sum-loop.wasm
+
+      - name: Export raw Sightglass JSON benchmark results
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIGHTGLASS=third_party/sightglass/target/release/sightglass-cli
+          "${SIGHTGLASS}" benchmark \
+            --engine target/release/libwasm_x32_sightglass.so \
+            --name wasm-x32-tier1 \
+            --measure cycles \
+            --iters 5 \
+            --raw \
+            --output-format json \
+            --output-file sightglass-results.json \
+            -- benchmarks/sightglass/wasm-x32.suite
+          head -n 30 sightglass-results.json
+
+      - name: Upload Sightglass benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: sightglass-results
+          path: sightglass-results.json
+
+  test-x32:
+    name: Test & Benchmark (linux-x32 QEMU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout WebAssembly/testsuite
+        uses: actions/checkout@v4
+        with:
+          repository: WebAssembly/testsuite
+          path: third_party/testsuite
+          fetch-depth: 1
+
+      - name: Free disk space on runner
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Install QEMU, rootfs & x32 multilib tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils busybox-static cpio gzip xz-utils zstd e2fsprogs \
+            g++-multilib
+
+      - name: Ensure Rust linux-x32 target
+        shell: bash
+        run: |
+          rustup target add x86_64-unknown-linux-gnux32
+          rustc --version
+          cargo --version
+
+      - name: Generate Sightglass Wasm 2.0 + SIMD benchmarks
+        shell: bash
+        run: python3 scripts/generate-sightglass-benchmarks.py
+
+      - name: Cross-compile workspace tests, CLI, Sightglass engine & spec runner for x86_64-unknown-linux-gnux32
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --target x86_64-unknown-linux-gnux32 --no-run --message-format=json \
+            | python3 -c '
+          import json, os, sys
+          cwd = os.getcwd()
+          bins = []
+          for line in sys.stdin:
+              try:
+                  msg = json.loads(line)
+              except Exception:
+                  continue
+              if msg.get("reason") == "compiler-artifact" and msg.get("profile", {}).get("test"):
+                  exe = msg.get("executable")
+                  if exe:
+                      bins.append(os.path.relpath(exe, cwd))
+          for b in sorted(set(bins)):
+              print(b)
+          ' > .x32-test-bins.txt
+          cat .x32-test-bins.txt
+          cargo build --release --target x86_64-unknown-linux-gnux32 --bin wasm-x32-cli
+          cargo build --release --target x86_64-unknown-linux-gnux32 -p wasm-x32-sightglass
+          cargo build --release --target x86_64-unknown-linux-gnux32 --bin wasm-x32-spec
+          file target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli
+          file target/x86_64-unknown-linux-gnux32/release/libwasm_x32_sightglass.so
+          file target/x86_64-unknown-linux-gnux32/release/wasm-x32-spec
+
+      - name: Restore QEMU x32 VM cache
+        id: vm-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /tmp/cork-x32-vm/vmlinuz
+            /tmp/cork-x32-vm/initrd.img
+            /tmp/cork-x32-vm/rootfs.img
+          key: x32-qemu-vm-v1-${{ hashFiles('scripts/run-x32-qemu-ci.sh') }}
+
+      - name: Execute x32 tests, WebAssembly testsuite & benchmarks inside Gentoo x32 QEMU VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/wasm-x32-guest.sh <<'GUEST_EOF'
+          #!/bin/bash
+          set -euo pipefail
+          echo "=== Guest ABI check ==="
+          uname -a
+          if command -v file >/dev/null 2>&1; then
+            file /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli
+            file /cork/target/x86_64-unknown-linux-gnux32/release/libwasm_x32_sightglass.so
+            file /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-spec
+          fi
+          ldd /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli || true
+
+          echo "=== Running x32 unit, trap & Sightglass BenchApi test binaries ==="
+          ran=0
+          while IFS= read -r rel; do
+            [ -n "${rel}" ] || continue
+            bin="/cork/${rel}"
+            echo "--- Running $(basename "${bin}") ---"
+            "${bin}" --nocapture
+            ran=$((ran + 1))
+          done < /cork/.x32-test-bins.txt
+          echo "Executed ${ran} x32 test binaries."
+          [ "${ran}" -gt 0 ]
+
+          echo "=== Running official WebAssembly spec testsuite natively on linux-x32 ==="
+          /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-spec \
+            --testsuite-dir /cork/third_party/testsuite \
+            --strict-files i32.wast,i64.wast,nop.wast,unreachable.wast \
+            --min-passed 500
+
+          echo "=== Running x32 CLI info & benchmark ==="
+          /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli --info
+          /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli
+          GUEST_EOF
+          scripts/run-x32-qemu-ci.sh /tmp/wasm-x32-guest.sh
+
+      - name: Save QEMU x32 VM cache
+        if: always() && steps.vm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /tmp/cork-x32-vm/vmlinuz
+            /tmp/cork-x32-vm/initrd.img
+            /tmp/cork-x32-vm/rootfs.img
+          key: x32-qemu-vm-v1-${{ hashFiles('scripts/run-x32-qemu-ci.sh') }}

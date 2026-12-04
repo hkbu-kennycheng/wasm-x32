@@ -649,18 +649,15 @@ impl Assembler {
         self.emit_i32(0);
     }
 
-    /// Direct 5-byte `call rel32` to an external host/simdutf address (patched once slab base is known),
-    /// or falls back to `mov r11, imm64; call r11` on LP64 when target exceeds ±2 GiB.
+    /// Call an external host/simdutf address safely on both x32 and LP64.
+    /// On x32, `mov r11d, imm32; call r11` zero-extends into 64-bit `r11` and reaches
+    /// any 32-bit address even when mmap code slabs (~0xf7xxxxxx) and PIE text (~0x56xxxxxx)
+    /// are >2 GiB apart (where signed `call rel32` would overflow 64-bit RIP).
     pub fn call_external(&mut self, target_addr: usize) {
         #[cfg(all(target_arch = "x86_64", target_pointer_width = "32"))]
         {
-            // On x32, the entire 4 GiB address space is reachable via rel32!
-            self.emit_u8(0xE8);
-            self.relocs.push(Reloc {
-                patch_offset: self.code.len() as u32,
-                target_addr,
-            });
-            self.emit_i32(0);
+            self.mov_ri32(Gpr::R11, target_addr as u32 as i32);
+            self.call_reg(Gpr::R11);
         }
         #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "32")))]
         {
@@ -779,6 +776,315 @@ impl Assembler {
         self.emit_rex(false, dst.hi(), false, src.hi());
         self.emit_u8(0x0F);
         self.emit_u8(0x6E);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn div64(&mut self, divisor: Gpr) {
+        self.record_trap(TrapCode::IntDivByZero);
+        self.emit_rex(true, false, false, divisor.hi());
+        self.emit_u8(0xF7);
+        self.emit_modrm(0b11, 6, divisor.enc());
+    }
+
+    pub fn shl_cl64(&mut self, dst: Gpr) {
+        self.emit_rex(true, false, false, dst.hi());
+        self.emit_u8(0xD3);
+        self.emit_modrm(0b11, 4, dst.enc());
+    }
+
+    pub fn shr_cl64(&mut self, dst: Gpr) {
+        self.emit_rex(true, false, false, dst.hi());
+        self.emit_u8(0xD3);
+        self.emit_modrm(0b11, 5, dst.enc());
+    }
+
+    pub fn sar_cl64(&mut self, dst: Gpr) {
+        self.emit_rex(true, false, false, dst.hi());
+        self.emit_u8(0xD3);
+        self.emit_modrm(0b11, 7, dst.enc());
+    }
+
+    pub fn rol_cl32(&mut self, dst: Gpr) {
+        self.emit_rex(false, false, false, dst.hi());
+        self.emit_u8(0xD3);
+        self.emit_modrm(0b11, 0, dst.enc());
+    }
+
+    pub fn ror_cl32(&mut self, dst: Gpr) {
+        self.emit_rex(false, false, false, dst.hi());
+        self.emit_u8(0xD3);
+        self.emit_modrm(0b11, 1, dst.enc());
+    }
+
+    pub fn rol_cl64(&mut self, dst: Gpr) {
+        self.emit_rex(true, false, false, dst.hi());
+        self.emit_u8(0xD3);
+        self.emit_modrm(0b11, 0, dst.enc());
+    }
+
+    pub fn ror_cl64(&mut self, dst: Gpr) {
+        self.emit_rex(true, false, false, dst.hi());
+        self.emit_u8(0xD3);
+        self.emit_modrm(0b11, 1, dst.enc());
+    }
+
+    pub fn popcnt32(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_u8(0xF3);
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xB8);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn popcnt64(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_u8(0xF3);
+        self.emit_rex(true, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xB8);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn bsf32(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBC);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn bsr32(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBD);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn bsf64(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_rex(true, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBC);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn bsr64(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_rex(true, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBD);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn cmovcc64(&mut self, cond: Cond, dst: Gpr, src: Gpr) {
+        self.emit_rex(true, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x40 | (cond as u8));
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn movsx_r32_r8(&mut self, dst: Gpr, src: Gpr) {
+        let need_rex = dst.hi() || src.hi() || matches!(src, Gpr::Rsp | Gpr::Rbp | Gpr::Rsi | Gpr::Rdi);
+        if need_rex {
+            self.emit_u8(0x40 | ((dst.hi() as u8) << 2) | (src.hi() as u8));
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBE);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn movsx_r32_r16(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBF);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn movsx_r64_r8(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_rex(true, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBE);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn movsx_r64_r16(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_rex(true, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBF);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn movsxd_r64_r32(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_rex(true, dst.hi(), false, src.hi());
+        self.emit_u8(0x63);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    // --- Sub-word 64-bit-addressed loads/stores ---
+
+    pub fn movzx_rm8_idx(&mut self, dst: Gpr, base: Gpr, index: Gpr, disp: i32, sext64: bool) {
+        self.record_trap(TrapCode::MemoryOob);
+        self.emit_rex(sext64, dst.hi(), index.hi(), base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(if sext64 { 0xBE } else { 0xB6 });
+        self.emit_mem_base_index_disp(dst.enc(), base, index, disp);
+    }
+
+    pub fn movsx32_rm8_idx(&mut self, dst: Gpr, base: Gpr, index: Gpr, disp: i32) {
+        self.record_trap(TrapCode::MemoryOob);
+        self.emit_rex(false, dst.hi(), index.hi(), base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBE);
+        self.emit_mem_base_index_disp(dst.enc(), base, index, disp);
+    }
+
+    pub fn movzx_rm16_idx(&mut self, dst: Gpr, base: Gpr, index: Gpr, disp: i32, sext64: bool) {
+        self.record_trap(TrapCode::MemoryOob);
+        self.emit_rex(sext64, dst.hi(), index.hi(), base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(if sext64 { 0xBF } else { 0xB7 });
+        self.emit_mem_base_index_disp(dst.enc(), base, index, disp);
+    }
+
+    pub fn movsx32_rm16_idx(&mut self, dst: Gpr, base: Gpr, index: Gpr, disp: i32) {
+        self.record_trap(TrapCode::MemoryOob);
+        self.emit_rex(false, dst.hi(), index.hi(), base.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBF);
+        self.emit_mem_base_index_disp(dst.enc(), base, index, disp);
+    }
+
+    pub fn movsxd_rm32_idx(&mut self, dst: Gpr, base: Gpr, index: Gpr, disp: i32) {
+        self.record_trap(TrapCode::MemoryOob);
+        self.emit_rex(true, dst.hi(), index.hi(), base.hi());
+        self.emit_u8(0x63);
+        self.emit_mem_base_index_disp(dst.enc(), base, index, disp);
+    }
+
+    pub fn mov_mr8_idx(&mut self, base: Gpr, index: Gpr, disp: i32, src: Gpr) {
+        self.record_trap(TrapCode::MemoryOob);
+        let need_rex = src.hi() || index.hi() || base.hi() || matches!(src, Gpr::Rsp | Gpr::Rbp | Gpr::Rsi | Gpr::Rdi);
+        if need_rex {
+            self.emit_u8(0x40 | ((src.hi() as u8) << 2) | ((index.hi() as u8) << 1) | (base.hi() as u8));
+        }
+        self.emit_u8(0x88);
+        self.emit_mem_base_index_disp(src.enc(), base, index, disp);
+    }
+
+    pub fn mov_mr16_idx(&mut self, base: Gpr, index: Gpr, disp: i32, src: Gpr) {
+        self.record_trap(TrapCode::MemoryOob);
+        self.emit_u8(0x66);
+        self.emit_rex(false, src.hi(), index.hi(), base.hi());
+        self.emit_u8(0x89);
+        self.emit_mem_base_index_disp(src.enc(), base, index, disp);
+    }
+
+    // --- Scalar f32/f64 SSE2 instructions ---
+
+    pub fn movq_xmm_gpr(&mut self, dst: Xmm, src: Gpr) {
+        self.emit_u8(0x66);
+        self.emit_rex(true, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x6E);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn movq_gpr_xmm(&mut self, dst: Gpr, src: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex(true, src.hi(), false, dst.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x7E);
+        self.emit_modrm(0b11, src.enc(), dst.enc());
+    }
+
+    pub fn sse_ss_rr(&mut self, op: u8, dst: Xmm, src: Xmm) {
+        self.emit_u8(0xF3);
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(op);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn sse_sd_rr(&mut self, op: u8, dst: Xmm, src: Xmm) {
+        self.emit_u8(0xF2);
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(op);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn ucomiss(&mut self, a: Xmm, b: Xmm) {
+        self.emit_rex(false, a.hi(), false, b.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2E);
+        self.emit_modrm(0b11, a.enc(), b.enc());
+    }
+
+    pub fn ucomisd(&mut self, a: Xmm, b: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex(false, a.hi(), false, b.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2E);
+        self.emit_modrm(0b11, a.enc(), b.enc());
+    }
+
+    pub fn cvtsi2ss(&mut self, dst: Xmm, src: Gpr, is_i64: bool) {
+        self.emit_u8(0xF3);
+        self.emit_rex(is_i64, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2A);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn cvtsi2sd(&mut self, dst: Xmm, src: Gpr, is_i64: bool) {
+        self.emit_u8(0xF2);
+        self.emit_rex(is_i64, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2A);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn cvttss2si(&mut self, dst: Gpr, src: Xmm, is_i64: bool) {
+        self.emit_u8(0xF3);
+        self.emit_rex(is_i64, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2C);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn cvttsd2si(&mut self, dst: Gpr, src: Xmm, is_i64: bool) {
+        self.emit_u8(0xF2);
+        self.emit_rex(is_i64, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2C);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn cvtss2sd(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_ss_rr(0x5A, dst, src);
+    }
+
+    pub fn cvtsd2ss(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_sd_rr(0x5A, dst, src);
+    }
+
+    pub fn pxor(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xEF);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn pand(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xDB);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn por(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xEB);
         self.emit_modrm(0b11, dst.enc(), src.enc());
     }
 
