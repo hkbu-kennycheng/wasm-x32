@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/wasm-x32-simdutf",
+  "crates/wasm-x32-frontend",
+  "crates/wasm-x32-asm",
+  "crates/wasm-x32-runtime",
+  "crates/wasm-x32-baseline",
+  "crates/wasm-x32-opt",
+  "crates/wasm-x32-wasi",
+  "crates/wasm-x32-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

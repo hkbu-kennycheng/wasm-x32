@@ -1,0 +1,8 @@
+[package]
+name = "wasm-x32-frontend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wasm-x32-simdutf = { path = "../wasm-x32-simdutf" }

@@ -1,0 +1,6 @@
+[target.x86_64-unknown-linux-gnux32]
+linker = "gcc"
+rustflags = [
+  "-C", "target-feature=+sse4.2,+popcnt,+bmi1,+bmi2",
+  "-C", "link-arg=-mx32",
+]

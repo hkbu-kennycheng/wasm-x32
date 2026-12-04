@@ -1,0 +1,829 @@
+//! OS-facing Linux x32 / x86_64 runtime layer:
+//! - Global `VaBudgetManager` (`AtomicU32`) enforcing 4 GiB VA ceiling on x32
+//! - `LinearMemory` with 64 KiB trailing `PROT_NONE` micro-guard page & `mremap` grow
+//! - Staged 2 MiB W^X `CodeSlabAllocator` with sorted trap-table PC registry
+//! - Cache-line-0-dense `#[repr(C, align(64))] VMContext` with compile-time `offset_of!`
+//! - Linux `SA_SIGINFO | SA_ONSTACK` signal handler (`SIGSEGV`/`SIGFPE`/`SIGILL`) +
+//!   `global_asm!` `enter_wasm_trampoline` / `trap_resume_trampoline`
+
+use core::arch::global_asm;
+use core::cell::Cell;
+use core::ffi::c_void;
+use core::mem::{offset_of, size_of};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use wasm_x32_asm::{Reloc, TrapCode, TrapEntry};
+use wasm_x32_simdutf::SimdUtfHelperTable;
+
+pub const WASM_PAGE_SIZE: usize = 65_536;
+pub const MICRO_GUARD_SIZE: usize = 65_536;
+pub const CODE_SLAB_SIZE: usize = 2 * 1024 * 1024;
+pub const DEFAULT_MEM_VA_CAP: u32 = 2_560 * 1024 * 1024; // 2.5 GiB
+pub const DEFAULT_CODE_VA_CAP: u32 = 128 * 1024 * 1024;  // 128 MiB
+
+/// Explicit 64-bit general-purpose register type in Linux `ucontext_t` (i64 on BOTH LP64 and x32).
+pub type Greg = i64;
+const _: () = assert!(size_of::<Greg>() == 8, "greg_t must be 64-bit on x86_64 and x32");
+
+// Linux constants (identical on x86_64 LP64 and x32 ILP32)
+const PROT_NONE: i32 = 0x0;
+const PROT_READ: i32 = 0x1;
+const PROT_WRITE: i32 = 0x2;
+const PROT_EXEC: i32 = 0x4;
+const MAP_PRIVATE: i32 = 0x02;
+const MAP_ANONYMOUS: i32 = 0x20;
+const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+const MREMAP_MAYMOVE: i32 = 1;
+const MADV_DONTNEED: i32 = 4;
+
+const SIGILL: i32 = 4;
+const SIGFPE: i32 = 8;
+const SIGSEGV: i32 = 11;
+const SA_SIGINFO: i32 = 0x0000_0004;
+const SA_ONSTACK: i32 = 0x0800_0000;
+const SA_NODEFER: i32 = 0x4000_0000;
+const REG_RIP: usize = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SigSet {
+    val: [usize; 16],
+}
+
+#[repr(C)]
+struct SigAction {
+    sa_sigaction: usize,
+    sa_flags: usize,
+    sa_restorer: usize,
+    sa_mask: SigSet,
+}
+
+#[repr(C)]
+struct StackT {
+    ss_sp: *mut c_void,
+    ss_flags: i32,
+    ss_size: usize,
+}
+
+/// Exact Linux `ucontext_t` prefix up through `uc_mcontext.gregs[23]`.
+#[cfg(target_pointer_width = "64")]
+#[repr(C)]
+struct UContextPrefix {
+    uc_flags: u64,
+    uc_link: *mut c_void,
+    uc_stack: StackT,
+    gregs: [Greg; 23],
+}
+
+#[cfg(target_pointer_width = "32")]
+#[repr(C)]
+struct UContextPrefix {
+    uc_flags: u32,
+    uc_link: *mut c_void,
+    uc_stack: StackT,
+    _align_pad: u32,
+    gregs: [Greg; 23],
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(offset_of!(UContextPrefix, gregs) == 40);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(offset_of!(UContextPrefix, gregs) == 24);
+
+extern "C" {
+    fn mmap(
+        addr: *mut c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, length: usize) -> i32;
+    fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    fn mremap(old_address: *mut c_void, old_size: usize, new_size: usize, flags: i32) -> *mut c_void;
+    fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
+    fn sigaction(signum: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
+    fn sigaltstack(ss: *const StackT, old_ss: *mut StackT) -> i32;
+}
+
+// ---------------------------------------------------------------------------
+// Global VaBudgetManager (4 GiB Linux x32 VA Budgeter)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaExhausted {
+    pub requested: u32,
+    pub used: u32,
+    pub cap: u32,
+}
+
+pub struct VaBudgetManager {
+    used_bytes: AtomicU32,
+    cap_bytes: AtomicU32,
+}
+
+impl VaBudgetManager {
+    pub const fn new(cap_bytes: u32) -> Self {
+        Self {
+            used_bytes: AtomicU32::new(0),
+            cap_bytes: AtomicU32::new(cap_bytes),
+        }
+    }
+
+    pub fn global() -> &'static Self {
+        static GLOBAL: VaBudgetManager =
+            VaBudgetManager::new(DEFAULT_MEM_VA_CAP + DEFAULT_CODE_VA_CAP);
+        &GLOBAL
+    }
+
+    pub fn set_cap(&self, cap: u32) {
+        self.cap_bytes.store(cap, Ordering::Release);
+    }
+
+    pub fn used(&self) -> u32 {
+        self.used_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn cap(&self) -> u32 {
+        self.cap_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn try_reserve(&'static self, bytes: u32) -> Result<VaReservation, VaExhausted> {
+        let mut cur = self.used_bytes.load(Ordering::Acquire);
+        loop {
+            let cap = self.cap_bytes.load(Ordering::Acquire);
+            let next = cur.checked_add(bytes).ok_or(VaExhausted {
+                requested: bytes,
+                used: cur,
+                cap,
+            })?;
+            if next > cap {
+                return Err(VaExhausted {
+                    requested: bytes,
+                    used: cur,
+                    cap,
+                });
+            }
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(VaReservation {
+                        mgr: self,
+                        bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: u32) {
+        self.used_bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+pub struct VaReservation {
+    mgr: &'static VaBudgetManager,
+    bytes: u32,
+}
+
+impl VaReservation {
+    pub fn bytes(&self) -> u32 {
+        self.bytes
+    }
+
+    pub fn extend(&mut self, extra: u32) -> Result<(), VaExhausted> {
+        let added = self.mgr.try_reserve(extra)?;
+        self.bytes += added.bytes;
+        core::mem::forget(added);
+        Ok(())
+    }
+}
+
+impl Drop for VaReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.mgr.release(self.bytes);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LinearMemory (Mode A: Active RW + 64 KiB trailing PROT_NONE micro-guard)
+// ---------------------------------------------------------------------------
+
+pub struct LinearMemory {
+    base: *mut u8,
+    active_len: usize,
+    reserved_len: usize, // includes MICRO_GUARD_SIZE
+    max_pages: u32,
+    _va: VaReservation,
+}
+
+unsafe impl Send for LinearMemory {}
+
+impl LinearMemory {
+    pub fn new(min_pages: u32, max_pages: Option<u32>) -> Result<Self, String> {
+        Self::with_budget(VaBudgetManager::global(), min_pages, max_pages)
+    }
+
+    pub fn with_budget(
+        budget: &'static VaBudgetManager,
+        min_pages: u32,
+        max_pages: Option<u32>,
+    ) -> Result<Self, String> {
+        let max_p = max_pages.unwrap_or(min_pages.max(256)).max(min_pages);
+        // Reserve up to min(max_p, 1024 pages = 64 MiB) initially so x32 VA stays frugal.
+        let initial_reserve_pages = max_p.min(min_pages.max(64));
+        let active_len = (min_pages as usize) * WASM_PAGE_SIZE;
+        let reserved_len = (initial_reserve_pages as usize) * WASM_PAGE_SIZE + MICRO_GUARD_SIZE;
+
+        let va = budget
+            .try_reserve(reserved_len as u32)
+            .map_err(|e| format!("VA budget exhausted: {:?}", e))?;
+
+        let ptr = unsafe {
+            mmap(
+                core::ptr::null_mut(),
+                reserved_len,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == MAP_FAILED {
+            return Err("mmap PROT_NONE failed for LinearMemory".to_string());
+        }
+        if active_len > 0 {
+            let rc = unsafe { mprotect(ptr, active_len, PROT_READ | PROT_WRITE) };
+            if rc != 0 {
+                unsafe { munmap(ptr, reserved_len) };
+                return Err("mprotect RW failed for LinearMemory".to_string());
+            }
+        }
+        Ok(Self {
+            base: ptr as *mut u8,
+            active_len,
+            reserved_len,
+            max_pages: max_p,
+            _va: va,
+        })
+    }
+
+    #[inline]
+    pub fn base_ptr(&self) -> *mut u8 {
+        self.base
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.active_len
+    }
+
+    #[inline]
+    pub fn pages(&self) -> u32 {
+        (self.active_len / WASM_PAGE_SIZE) as u32
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.base, self.active_len) }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.base, self.active_len) }
+    }
+
+    pub fn grow(&mut self, delta_pages: u32) -> Result<u32, String> {
+        let old_pages = self.pages();
+        let new_pages = old_pages
+            .checked_add(delta_pages)
+            .ok_or_else(|| "page count overflow".to_string())?;
+        if new_pages > self.max_pages {
+            return Err("exceeds max_pages".to_string());
+        }
+        let new_active = (new_pages as usize) * WASM_PAGE_SIZE;
+        let needed_reserved = new_active + MICRO_GUARD_SIZE;
+
+        if needed_reserved > self.reserved_len {
+            let extra = (needed_reserved - self.reserved_len) as u32;
+            self._va
+                .extend(extra)
+                .map_err(|e| format!("VA budget exhausted on grow: {:?}", e))?;
+            let new_ptr = unsafe {
+                mremap(
+                    self.base as *mut c_void,
+                    self.reserved_len,
+                    needed_reserved,
+                    MREMAP_MAYMOVE,
+                )
+            };
+            if new_ptr == MAP_FAILED {
+                return Err("mremap failed on LinearMemory::grow".to_string());
+            }
+            self.base = new_ptr as *mut u8;
+            self.reserved_len = needed_reserved;
+            // Ensure trailing 64 KiB micro-guard stays PROT_NONE
+            unsafe {
+                mprotect(
+                    self.base.add(new_active) as *mut c_void,
+                    MICRO_GUARD_SIZE,
+                    PROT_NONE,
+                );
+            }
+        }
+        if new_active > self.active_len {
+            let rc = unsafe {
+                mprotect(
+                    self.base.add(self.active_len) as *mut c_void,
+                    new_active - self.active_len,
+                    PROT_READ | PROT_WRITE,
+                )
+            };
+            if rc != 0 {
+                return Err("mprotect RW failed on LinearMemory::grow".to_string());
+            }
+            self.active_len = new_active;
+        }
+        Ok(old_pages)
+    }
+
+    pub fn reset_pages(&mut self) {
+        if self.active_len > 0 {
+            unsafe {
+                madvise(self.base as *mut c_void, self.active_len, MADV_DONTNEED);
+            }
+        }
+    }
+}
+
+impl Drop for LinearMemory {
+    fn drop(&mut self) {
+        if !self.base.is_null() && self.reserved_len > 0 {
+            unsafe {
+                munmap(self.base as *mut c_void, self.reserved_len);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Staged W^X CodeSlabAllocator & Global PC -> TrapEntry Registry
+// ---------------------------------------------------------------------------
+
+struct SlabRecord {
+    base: usize,
+    len: usize,
+    traps: Vec<TrapEntry>,
+}
+
+fn slab_registry() -> &'static Mutex<Vec<SlabRecord>> {
+    static REG: OnceLock<Mutex<Vec<SlabRecord>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub struct ExecutableCode {
+    base: *mut u8,
+    len: usize,
+    entry_offset: usize,
+    _va: VaReservation,
+}
+
+unsafe impl Send for ExecutableCode {}
+unsafe impl Sync for ExecutableCode {}
+
+impl ExecutableCode {
+    pub fn allocate_and_seal(
+        code: &[u8],
+        traps: &[TrapEntry],
+        relocs: &[Reloc],
+    ) -> Result<Self, String> {
+        let alloc_len = ((code.len() + WASM_PAGE_SIZE - 1) / WASM_PAGE_SIZE).max(1) * WASM_PAGE_SIZE;
+        let va = VaBudgetManager::global()
+            .try_reserve(alloc_len as u32)
+            .map_err(|e| format!("code VA budget exhausted: {:?}", e))?;
+        let ptr = unsafe {
+            mmap(
+                core::ptr::null_mut(),
+                alloc_len,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == MAP_FAILED {
+            return Err("mmap RW failed for CodeSlab".to_string());
+        }
+        let base = ptr as *mut u8;
+        unsafe {
+            core::ptr::copy_nonoverlapping(code.as_ptr(), base, code.len());
+            // Apply direct call rel32 relocations now that slab base address is known
+            for rel in relocs {
+                let patch_addr = (base as usize) + (rel.patch_offset as usize);
+                let next_ip = patch_addr + 4;
+                let disp = (rel.target_addr as isize - next_ip as isize) as i32;
+                core::ptr::copy_nonoverlapping(
+                    disp.to_le_bytes().as_ptr(),
+                    patch_addr as *mut u8,
+                    4,
+                );
+            }
+        }
+        // Seal W^X: RW -> RX
+        let rc = unsafe { mprotect(ptr, alloc_len, PROT_READ | PROT_EXEC) };
+        if rc != 0 {
+            unsafe { munmap(ptr, alloc_len) };
+            return Err("mprotect RX failed for CodeSlab".to_string());
+        }
+
+        let mut sorted_traps = traps.to_vec();
+        sorted_traps.sort_by_key(|t| t.pc_offset);
+        {
+            let mut reg = slab_registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.push(SlabRecord {
+                base: base as usize,
+                len: alloc_len,
+                traps: sorted_traps,
+            });
+            reg.sort_by_key(|r| r.base);
+        }
+
+        Ok(Self {
+            base,
+            len: alloc_len,
+            entry_offset: 0,
+            _va: va,
+        })
+    }
+
+    #[inline]
+    pub fn entry_ptr(&self) -> usize {
+        (self.base as usize) + self.entry_offset
+    }
+}
+
+impl Drop for ExecutableCode {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            {
+                let mut reg = slab_registry().lock().unwrap_or_else(|e| e.into_inner());
+                let b = self.base as usize;
+                reg.retain(|r| r.base != b);
+            }
+            unsafe {
+                munmap(self.base as *mut c_void, self.len);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cache-Dense VMContext (Cache Line 0: 0x00..0x40 on x32)
+// ---------------------------------------------------------------------------
+
+#[repr(C, align(64))]
+pub struct VMContext {
+    pub mem0_base: usize,
+    pub mem0_len: usize,
+    pub stack_limit: usize,
+    pub fuel_counter: i64,
+    pub tables_ptr: usize,
+    pub globals_ptr: usize,
+    pub memories_ptr: usize,
+    pub func_refs_ptr: usize,
+    pub type_ids_ptr: usize,
+    pub trap_state_ptr: usize,
+    pub host_helpers_ptr: usize,
+    pub simdutf_table_ptr: usize,
+}
+
+impl VMContext {
+    pub const OFF_MEM0_BASE: i32 = offset_of!(VMContext, mem0_base) as i32;
+    pub const OFF_MEM0_LEN: i32 = offset_of!(VMContext, mem0_len) as i32;
+    pub const OFF_STACK_LIMIT: i32 = offset_of!(VMContext, stack_limit) as i32;
+    pub const OFF_FUEL_COUNTER: i32 = offset_of!(VMContext, fuel_counter) as i32;
+    pub const OFF_GLOBALS_PTR: i32 = offset_of!(VMContext, globals_ptr) as i32;
+    pub const OFF_SIMDUTF_TABLE_PTR: i32 = offset_of!(VMContext, simdutf_table_ptr) as i32;
+
+    pub fn new(
+        mem0: Option<&LinearMemory>,
+        globals: *mut i64,
+        simdutf_table: *const SimdUtfHelperTable,
+    ) -> Self {
+        Self {
+            mem0_base: mem0.map(|m| m.base_ptr() as usize).unwrap_or(0),
+            mem0_len: mem0.map(|m| m.len()).unwrap_or(0),
+            stack_limit: 0,
+            fuel_counter: i64::MAX,
+            tables_ptr: 0,
+            globals_ptr: globals as usize,
+            memories_ptr: 0,
+            func_refs_ptr: 0,
+            type_ids_ptr: 0,
+            trap_state_ptr: 0,
+            host_helpers_ptr: 0,
+            simdutf_table_ptr: simdutf_table as usize,
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<VMContext>() == 64, "VMContext fits in 1 cache line on x32");
+
+// ---------------------------------------------------------------------------
+// Linux x86_64/x32 Signal Handler & Trampolines (SIGSEGV / SIGFPE / SIGILL)
+// ---------------------------------------------------------------------------
+
+/// Saved callee-saved state for unwinding out of a trapped JIT frame back to Rust.
+#[repr(C)]
+#[derive(Default)]
+struct TrapJumpBuf {
+    rbx: u64,
+    rbp: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+    rsp: u64,
+    resume_pc: u64,
+}
+
+thread_local! {
+    static TLS_TRAP_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static TLS_TRAP_CODE: Cell<u8> = const { Cell::new(0) };
+    static TLS_JMP_BUF: Cell<*mut TrapJumpBuf> = const { Cell::new(core::ptr::null_mut()) };
+    static TLS_ALTSTACK_INIT: Cell<bool> = const { Cell::new(false) };
+}
+
+static SIGNALS_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+fn ensure_thread_altstack() {
+    TLS_ALTSTACK_INIT.with(|init| {
+        if init.get() {
+            return;
+        }
+        const ALT_SIZE: usize = 65_536;
+        let ptr = unsafe {
+            mmap(
+                core::ptr::null_mut(),
+                ALT_SIZE,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr != MAP_FAILED {
+            let ss = StackT {
+                ss_sp: ptr,
+                ss_flags: 0,
+                ss_size: ALT_SIZE,
+            };
+            unsafe {
+                sigaltstack(&ss, core::ptr::null_mut());
+            }
+            init.set(true);
+        }
+    });
+}
+
+extern "C" fn wasm_signal_handler(sig: i32, _info: *mut c_void, uctx_raw: *mut c_void) {
+    let active = TLS_TRAP_ACTIVE.with(|a| a.get());
+    if !active || uctx_raw.is_null() {
+        std::process::abort();
+    }
+    let uctx = unsafe { &mut *(uctx_raw as *mut UContextPrefix) };
+    let fault_pc = uctx.gregs[REG_RIP] as usize;
+
+    let trap_code = lookup_trap_code(fault_pc).unwrap_or_else(|| match sig {
+        SIGSEGV => TrapCode::MemoryOob,
+        SIGFPE => TrapCode::IntDivByZero,
+        SIGILL => TrapCode::Unreachable,
+        _ => TrapCode::Unreachable,
+    });
+
+    TLS_TRAP_CODE.with(|c| c.set(trap_code as u8));
+    // Redirect RIP to `trap_resume_trampoline` (with RDI = jmp_buf ptr).
+    let jmp_ptr = TLS_JMP_BUF.with(|p| p.get()) as u64;
+    uctx.gregs[8] = jmp_ptr as i64; // REG_RDI == 8 on Linux x86_64/x32
+    uctx.gregs[REG_RIP] = (trap_resume_trampoline as *const () as usize) as i64;
+}
+
+fn lookup_trap_code(pc: usize) -> Option<TrapCode> {
+    let reg = slab_registry().try_lock().ok()?;
+    let idx = reg.partition_point(|r| r.base + r.len <= pc);
+    let slab = reg.get(idx)?;
+    if pc < slab.base || pc >= slab.base + slab.len {
+        return None;
+    }
+    let off = (pc - slab.base) as u32;
+    if let Ok(ti) = slab.traps.binary_search_by_key(&off, |t| t.pc_offset) {
+        return TrapCode::from_u8(slab.traps[ti].trap_code);
+    }
+    None
+}
+
+pub fn install_signal_handlers() {
+    ensure_thread_altstack();
+    if SIGNALS_INSTALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let sa = SigAction {
+        sa_sigaction: wasm_signal_handler as *const () as usize,
+        sa_flags: (SA_SIGINFO | SA_ONSTACK | SA_NODEFER) as usize,
+        sa_restorer: 0,
+        sa_mask: SigSet { val: [0; 16] },
+    };
+    unsafe {
+        sigaction(SIGSEGV, &sa, core::ptr::null_mut());
+        sigaction(SIGFPE, &sa, core::ptr::null_mut());
+        sigaction(SIGILL, &sa, core::ptr::null_mut());
+    }
+}
+
+global_asm!(
+    ".global enter_wasm_trampoline",
+    ".type enter_wasm_trampoline, @function",
+    "enter_wasm_trampoline:",
+    // System V x86_64 / x32 ABI:
+    //   rdi = entry_fn (usize)
+    //   rsi = vmctx_ptr (usize)
+    //   rdx = arg0 (i64)
+    //   rcx = arg1 (i64)
+    //   r8  = jmp_buf_ptr (*mut TrapJumpBuf)
+    //   r9  = out_result_ptr (*mut i64)
+    // Returns 0 on normal completion, 1 on trapped unwind.
+    "push rbp",
+    "mov rbp, rsp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "push r9",              // save out_result_ptr (also aligns stack to 16 bytes!)
+    // Save callee-saved regs into *r8 (TrapJumpBuf)
+    "mov [r8 + 0], rbx",
+    "mov [r8 + 8], rbp",
+    "mov [r8 + 16], r12",
+    "mov [r8 + 24], r13",
+    "mov [r8 + 32], r14",
+    "mov [r8 + 40], r15",
+    "mov [r8 + 48], rsp",
+    "lea rax, [rip + .Ltrap_land]",
+    "mov [r8 + 56], rax",
+    // Pin Wasm VM registers: r12 = vmctx, r14 = mem0_base, r15 = mem0_len
+    "mov r12, rsi",
+    "mov r14, [r12 + {off_base}]",
+    "mov r15, [r12 + {off_len}]",
+    // Pass Wasm args in rdi = arg0, rsi = arg1; call entry_fn in rax
+    "mov rax, rdi",
+    "mov rdi, rdx",
+    "mov rsi, rcx",
+    "call rax",
+    // Normal return: store rax into *out_result_ptr, return 0
+    "pop r9",
+    "mov [r9], rax",
+    "xor eax, eax",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+    ".Ltrap_land:",
+    "pop r9",
+    "mov eax, 1",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+
+    ".global trap_resume_trampoline",
+    ".type trap_resume_trampoline, @function",
+    "trap_resume_trampoline:",
+    // rdi = *const TrapJumpBuf (set by signal handler)
+    "mov rbx, [rdi + 0]",
+    "mov rbp, [rdi + 8]",
+    "mov r12, [rdi + 16]",
+    "mov r13, [rdi + 24]",
+    "mov r14, [rdi + 32]",
+    "mov r15, [rdi + 40]",
+    "mov rsp, [rdi + 48]",
+    "jmp qword ptr [rdi + 56]",
+    off_base = const VMContext::OFF_MEM0_BASE,
+    off_len = const VMContext::OFF_MEM0_LEN,
+);
+
+extern "C" {
+    fn enter_wasm_trampoline(
+        entry_fn: usize,
+        vmctx: *mut VMContext,
+        arg0: i64,
+        arg1: i64,
+        jmp_buf: *mut TrapJumpBuf,
+        out_res: *mut i64,
+    ) -> i32;
+    fn trap_resume_trampoline();
+}
+
+/// Execute a JIT-compiled Wasm function with full signal-trap recovery (`SIGSEGV`/`SIGFPE`/`SIGILL`).
+pub unsafe fn invoke_jit_i64(
+    entry_ptr: usize,
+    vmctx: &mut VMContext,
+    arg0: i64,
+    arg1: i64,
+) -> Result<i64, TrapCode> {
+    install_signal_handlers();
+    let mut jmp_buf = TrapJumpBuf::default();
+    let mut out_res: i64 = 0;
+
+    TLS_JMP_BUF.with(|p| p.set(&mut jmp_buf as *mut TrapJumpBuf));
+    TLS_TRAP_CODE.with(|c| c.set(0));
+    TLS_TRAP_ACTIVE.with(|a| a.set(true));
+
+    let trapped = enter_wasm_trampoline(
+        entry_ptr,
+        vmctx as *mut VMContext,
+        arg0,
+        arg1,
+        &mut jmp_buf as *mut TrapJumpBuf,
+        &mut out_res as *mut i64,
+    );
+
+    TLS_TRAP_ACTIVE.with(|a| a.set(false));
+    TLS_JMP_BUF.with(|p| p.set(core::ptr::null_mut()));
+
+    if trapped != 0 {
+        let code = TLS_TRAP_CODE.with(|c| c.get());
+        Err(TrapCode::from_u8(code).unwrap_or(TrapCode::Unreachable))
+    } else {
+        Ok(out_res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_x32_asm::{Assembler, Gpr};
+
+    #[test]
+    fn va_budget_enforces_cap_and_releases_on_drop() {
+        static LOCAL_BUDGET: VaBudgetManager = VaBudgetManager::new(1024 * 1024);
+        let r1 = LOCAL_BUDGET.try_reserve(600 * 1024).unwrap();
+        assert!(LOCAL_BUDGET.try_reserve(600 * 1024).is_err());
+        drop(r1);
+        assert_eq!(LOCAL_BUDGET.used(), 0);
+        let _r2 = LOCAL_BUDGET.try_reserve(900 * 1024).unwrap();
+    }
+
+    #[test]
+    fn traps_recover_cleanly_from_sigsegv_sigfpe_sigill() {
+        let mem = LinearMemory::new(1, Some(2)).unwrap();
+        let tbl = SimdUtfHelperTable::resolve();
+        let mut vmctx = VMContext::new(Some(&mem), core::ptr::null_mut(), &tbl);
+
+        // 1. SIGILL via ud2
+        let mut a1 = Assembler::new();
+        a1.ud2(TrapCode::Unreachable);
+        a1.ret();
+        a1.finalize();
+        let c1 = ExecutableCode::allocate_and_seal(&a1.code, &a1.traps, &a1.relocs).unwrap();
+        let res1 = unsafe { invoke_jit_i64(c1.entry_ptr(), &mut vmctx, 0, 0) };
+        assert_eq!(res1, Err(TrapCode::Unreachable));
+
+        // 2. SIGFPE via idiv by 0
+        let mut a2 = Assembler::new();
+        a2.mov_ri32(Gpr::Rax, 42);
+        a2.cdq();
+        a2.xor_rr32(Gpr::Rcx, Gpr::Rcx);
+        a2.idiv32(Gpr::Rcx);
+        a2.ret();
+        a2.finalize();
+        let c2 = ExecutableCode::allocate_and_seal(&a2.code, &a2.traps, &a2.relocs).unwrap();
+        let res2 = unsafe { invoke_jit_i64(c2.entry_ptr(), &mut vmctx, 0, 0) };
+        assert_eq!(res2, Err(TrapCode::IntDivByZero));
+
+        // 3. SIGSEGV on 64 KiB PROT_NONE micro-guard page (offset = 65536)
+        let mut a3 = Assembler::new();
+        a3.mov_ri32(Gpr::R11, 65536);
+        a3.mov_rm32_idx(Gpr::Rax, Gpr::R14, Gpr::R11, 0);
+        a3.ret();
+        a3.finalize();
+        let c3 = ExecutableCode::allocate_and_seal(&a3.code, &a3.traps, &a3.relocs).unwrap();
+        let res3 = unsafe { invoke_jit_i64(c3.entry_ptr(), &mut vmctx, 0, 0) };
+        assert_eq!(res3, Err(TrapCode::MemoryOob));
+    }
+}

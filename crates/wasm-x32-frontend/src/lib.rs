@@ -1,0 +1,654 @@
+//! Streaming WebAssembly 2.0 + SIMD binary parser and validator with compact 32-bit
+//! typed indices, a contiguous UTF-8 name arena, and `wasm-x32-simdutf` string validation.
+
+use std::fmt;
+use wasm_x32_simdutf::validate_utf8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FuncIdx(pub u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypeIdx(pub u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MemIdx(pub u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GlobalIdx(pub u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableIdx(pub u32);
+
+/// Compact 8-byte string reference into `ModuleInfo::name_arena` (vs 24-byte LP64 `String`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameSpan {
+    pub offset: u32,
+    pub len: u32,
+}
+
+/// Zero-copy slice of a function body in the original Wasm binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodySpan {
+    pub offset: u32,
+    pub len: u32,
+    pub uses_simd128: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValType {
+    I32,
+    I64,
+    F32,
+    F64,
+    V128,
+    FuncRef,
+    ExternRef,
+}
+
+impl ValType {
+    fn from_byte(b: u8) -> Result<Self, DecodeError> {
+        match b {
+            0x7F => Ok(Self::I32),
+            0x7E => Ok(Self::I64),
+            0x7D => Ok(Self::F32),
+            0x7C => Ok(Self::F64),
+            0x7B => Ok(Self::V128),
+            0x70 => Ok(Self::FuncRef),
+            0x6F => Ok(Self::ExternRef),
+            other => Err(DecodeError::InvalidValType(other)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuncType {
+    pub params: Vec<ValType>,
+    pub results: Vec<ValType>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryGuardMode {
+    /// Default x32 mode: explicit bounds check + 64 KiB trailing PROT_NONE micro-guard.
+    MicroGuard64K,
+    /// Power-of-two masking mode when memory is bounded and fixed.
+    Pow2Mask,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryPlan {
+    pub min_pages: u32,
+    pub max_pages: Option<u32>,
+    pub mode: MemoryGuardMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlobalDecl {
+    pub val_type: ValType,
+    pub mutable: bool,
+    pub init_i64: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportKind {
+    Func(TypeIdx),
+    Memory(MemoryPlan),
+    Global { val_type: ValType, mutable: bool },
+    Table { min: u32, max: Option<u32> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportDecl {
+    pub module: NameSpan,
+    pub field: NameSpan,
+    pub kind: ImportKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportKind {
+    Func(FuncIdx),
+    Table(TableIdx),
+    Memory(MemIdx),
+    Global(GlobalIdx),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportDecl {
+    pub name: NameSpan,
+    pub kind: ExportKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct DataSegment {
+    pub mem_idx: MemIdx,
+    pub offset: u32,
+    pub data_offset: u32,
+    pub data_len: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleInfo {
+    pub types: Vec<FuncType>,
+    pub imports: Vec<ImportDecl>,
+    pub num_imported_funcs: u32,
+    pub func_types: Vec<TypeIdx>,
+    pub memories: Vec<MemoryPlan>,
+    pub globals: Vec<GlobalDecl>,
+    pub exports: Vec<ExportDecl>,
+    pub start_func: Option<FuncIdx>,
+    pub bodies: Vec<BodySpan>,
+    pub data_segments: Vec<DataSegment>,
+    pub name_arena: Vec<u8>,
+    pub any_simd128: bool,
+}
+
+impl ModuleInfo {
+    #[inline]
+    pub fn name(&self, span: NameSpan) -> &str {
+        let start = span.offset as usize;
+        let end = start + span.len as usize;
+        // All spans in name_arena were validated with simdutf::validate_utf8.
+        unsafe { core::str::from_utf8_unchecked(&self.name_arena[start..end]) }
+    }
+
+    pub fn find_export_func(&self, name: &str) -> Option<FuncIdx> {
+        for exp in &self.exports {
+            if self.name(exp.name) == name {
+                if let ExportKind::Func(idx) = exp.kind {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn func_type_of(&self, idx: FuncIdx) -> Option<&FuncType> {
+        let i = idx.0 as usize;
+        let mut import_fi = 0usize;
+        for imp in &self.imports {
+            if let ImportKind::Func(ti) = imp.kind {
+                if import_fi == i {
+                    return self.types.get(ti.0 as usize);
+                }
+                import_fi += 1;
+            }
+        }
+        let local_idx = i.checked_sub(self.num_imported_funcs as usize)?;
+        let ti = self.func_types.get(local_idx)?;
+        self.types.get(ti.0 as usize)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodeError {
+    UnexpectedEof,
+    BadMagic,
+    UnsupportedVersion(u32),
+    InvalidSectionId(u8),
+    InvalidUtf8 { offset: usize },
+    InvalidValType(u8),
+    InvalidLeb128,
+    InvalidTypeTag(u8),
+    InvalidLimitsFlag(u8),
+    SectionOrder,
+    FunctionCodeCountMismatch { funcs: usize, bodies: usize },
+    InvalidExportKind(u8),
+    InvalidImportKind(u8),
+    DuplicateExport(String),
+    MemoryLimitExceeded(u32),
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    #[inline]
+    fn read_u8(&mut self) -> Result<u8, DecodeError> {
+        if self.pos >= self.bytes.len() {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        let b = self.bytes[self.pos];
+        self.pos += 1;
+        Ok(b)
+    }
+
+    #[inline]
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        let end = self.pos.checked_add(n).ok_or(DecodeError::UnexpectedEof)?;
+        if end > self.bytes.len() {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        let s = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn read_u32_leb(&mut self) -> Result<u32, DecodeError> {
+        let mut result = 0u32;
+        let mut shift = 0u32;
+        for _ in 0..5 {
+            let b = self.read_u8()?;
+            result |= ((b & 0x7F) as u32) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(result);
+            }
+            shift += 7;
+        }
+        Err(DecodeError::InvalidLeb128)
+    }
+
+    fn read_i64_leb(&mut self) -> Result<i64, DecodeError> {
+        let mut result = 0i64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let b = self.read_u8()?;
+            result |= ((b & 0x7F) as i64) << shift;
+            shift += 7;
+            if (b & 0x80) == 0 {
+                if shift < 64 && (b & 0x40) != 0 {
+                    result |= !0i64 << shift;
+                }
+                return Ok(result);
+            }
+        }
+        Err(DecodeError::InvalidLeb128)
+    }
+
+    fn read_limits(&mut self) -> Result<(u32, Option<u32>), DecodeError> {
+        let flag = self.read_u8()?;
+        match flag {
+            0x00 => {
+                let min = self.read_u32_leb()?;
+                Ok((min, None))
+            }
+            0x01 => {
+                let min = self.read_u32_leb()?;
+                let max = self.read_u32_leb()?;
+                if min > max {
+                    return Err(DecodeError::MemoryLimitExceeded(min));
+                }
+                Ok((min, Some(max)))
+            }
+            other => Err(DecodeError::InvalidLimitsFlag(other)),
+        }
+    }
+
+    fn read_name_into(&mut self, arena: &mut Vec<u8>) -> Result<NameSpan, DecodeError> {
+        let len = self.read_u32_leb()? as usize;
+        let start_pos = self.pos;
+        let raw = self.read_bytes(len)?;
+        if !validate_utf8(raw) {
+            return Err(DecodeError::InvalidUtf8 { offset: start_pos });
+        }
+        let offset = arena.len() as u32;
+        arena.extend_from_slice(raw);
+        Ok(NameSpan {
+            offset,
+            len: len as u32,
+        })
+    }
+}
+
+/// Quick single-pass scan of a function body's opcodes to detect `0xFD` (simd128) usage.
+fn body_uses_simd128(body: &[u8]) -> bool {
+    let mut r = Reader::new(body);
+    let Ok(local_groups) = r.read_u32_leb() else {
+        return false;
+    };
+    for _ in 0..local_groups {
+        if r.read_u32_leb().is_err() || r.read_u8().is_err() {
+            return false;
+        }
+    }
+    while r.remaining() > 0 {
+        let Ok(op) = r.read_u8() else { break };
+        if op == 0xFD {
+            return true;
+        }
+        match op {
+            0x41 => { let _ = r.read_i64_leb(); }
+            0x42 => { let _ = r.read_i64_leb(); }
+            0x43 => { let _ = r.read_bytes(4); }
+            0x44 => { let _ = r.read_bytes(8); }
+            0x28..=0x3E => {
+                let _ = r.read_u32_leb();
+                let _ = r.read_u32_leb();
+            }
+            0x0C | 0x0D | 0x10 | 0x20..=0x24 | 0x3F | 0x40 => {
+                let _ = r.read_u32_leb();
+            }
+            0x02..=0x04 => {
+                let _ = r.read_u8();
+            }
+            0x11 => {
+                let _ = r.read_u32_leb();
+                let _ = r.read_u32_leb();
+            }
+            0x0E => {
+                if let Ok(cnt) = r.read_u32_leb() {
+                    for _ in 0..=cnt {
+                        let _ = r.read_u32_leb();
+                    }
+                }
+            }
+            0xFC => {
+                if let Ok(sub) = r.read_u32_leb() {
+                    match sub {
+                        10 => { let _ = r.read_u32_leb(); let _ = r.read_u32_leb(); }
+                        11 => { let _ = r.read_u32_leb(); }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Parse and validate a WebAssembly 2.0 + SIMD binary into a compact `ModuleInfo`.
+pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
+    let mut r = Reader::new(wasm);
+    let magic = r.read_bytes(4)?;
+    if magic != b"\0asm" {
+        return Err(DecodeError::BadMagic);
+    }
+    let ver_bytes = r.read_bytes(4)?;
+    let ver = u32::from_le_bytes(ver_bytes.try_into().unwrap());
+    if ver != 1 {
+        return Err(DecodeError::UnsupportedVersion(ver));
+    }
+
+    let mut info = ModuleInfo {
+        types: Vec::new(),
+        imports: Vec::new(),
+        num_imported_funcs: 0,
+        func_types: Vec::new(),
+        memories: Vec::new(),
+        globals: Vec::new(),
+        exports: Vec::new(),
+        start_func: None,
+        bodies: Vec::new(),
+        data_segments: Vec::new(),
+        name_arena: Vec::new(),
+        any_simd128: false,
+    };
+
+    let mut last_section_id = 0u8;
+    let mut seen_exports = std::collections::HashSet::<String>::new();
+
+    while r.remaining() > 0 {
+        let sec_id = r.read_u8()?;
+        let sec_len = r.read_u32_leb()? as usize;
+        let sec_start = r.pos;
+        let sec_bytes = r.read_bytes(sec_len)?;
+
+        if sec_id != 0 {
+            if sec_id <= last_section_id && sec_id != 12 {
+                return Err(DecodeError::SectionOrder);
+            }
+            last_section_id = sec_id;
+        }
+
+        let mut sr = Reader::new(sec_bytes);
+        match sec_id {
+            0 => {
+                // Custom section: validate its name via simdutf.
+                let name_span = sr.read_name_into(&mut info.name_arena)?;
+                let _ = info.name(name_span);
+            }
+            1 => {
+                // Type section
+                let count = sr.read_u32_leb()?;
+                info.types.reserve(count as usize);
+                for _ in 0..count {
+                    let tag = sr.read_u8()?;
+                    if tag != 0x60 {
+                        return Err(DecodeError::InvalidTypeTag(tag));
+                    }
+                    let n_params = sr.read_u32_leb()?;
+                    let mut params = Vec::with_capacity(n_params as usize);
+                    for _ in 0..n_params {
+                        params.push(ValType::from_byte(sr.read_u8()?)?);
+                    }
+                    let n_results = sr.read_u32_leb()?;
+                    let mut results = Vec::with_capacity(n_results as usize);
+                    for _ in 0..n_results {
+                        results.push(ValType::from_byte(sr.read_u8()?)?);
+                    }
+                    info.types.push(FuncType { params, results });
+                }
+            }
+            2 => {
+                // Import section
+                let count = sr.read_u32_leb()?;
+                info.imports.reserve(count as usize);
+                for _ in 0..count {
+                    let module = sr.read_name_into(&mut info.name_arena)?;
+                    let field = sr.read_name_into(&mut info.name_arena)?;
+                    let kind_byte = sr.read_u8()?;
+                    let kind = match kind_byte {
+                        0x00 => {
+                            info.num_imported_funcs += 1;
+                            ImportKind::Func(TypeIdx(sr.read_u32_leb()?))
+                        }
+                        0x01 => {
+                            let _elem = sr.read_u8()?;
+                            let (min, max) = sr.read_limits()?;
+                            ImportKind::Table { min, max }
+                        }
+                        0x02 => {
+                            let (min_pages, max_pages) = sr.read_limits()?;
+                            let plan = MemoryPlan {
+                                min_pages,
+                                max_pages,
+                                mode: MemoryGuardMode::MicroGuard64K,
+                            };
+                            info.memories.push(plan);
+                            ImportKind::Memory(plan)
+                        }
+                        0x03 => {
+                            let val_type = ValType::from_byte(sr.read_u8()?)?;
+                            let mutable = sr.read_u8()? != 0;
+                            ImportKind::Global { val_type, mutable }
+                        }
+                        other => return Err(DecodeError::InvalidImportKind(other)),
+                    };
+                    info.imports.push(ImportDecl {
+                        module,
+                        field,
+                        kind,
+                    });
+                }
+            }
+            3 => {
+                // Function section
+                let count = sr.read_u32_leb()?;
+                info.func_types.reserve(count as usize);
+                for _ in 0..count {
+                    info.func_types.push(TypeIdx(sr.read_u32_leb()?));
+                }
+            }
+            4 => {
+                // Table section (skip)
+            }
+            5 => {
+                // Memory section
+                let count = sr.read_u32_leb()?;
+                for _ in 0..count {
+                    let (min_pages, max_pages) = sr.read_limits()?;
+                    if min_pages > 65536 {
+                        return Err(DecodeError::MemoryLimitExceeded(min_pages));
+                    }
+                    let mode = match max_pages {
+                        Some(m) if m == min_pages && m.is_power_of_two() && m <= 1024 => {
+                            MemoryGuardMode::Pow2Mask
+                        }
+                        _ => MemoryGuardMode::MicroGuard64K,
+                    };
+                    info.memories.push(MemoryPlan {
+                        min_pages,
+                        max_pages,
+                        mode,
+                    });
+                }
+            }
+            6 => {
+                // Global section
+                let count = sr.read_u32_leb()?;
+                for _ in 0..count {
+                    let val_type = ValType::from_byte(sr.read_u8()?)?;
+                    let mutable = sr.read_u8()? != 0;
+                    let init_op = sr.read_u8()?;
+                    let init_i64 = match init_op {
+                        0x41 => sr.read_i64_leb()?,
+                        0x42 => sr.read_i64_leb()?,
+                        0x43 => u32::from_le_bytes(sr.read_bytes(4)?.try_into().unwrap()) as i64,
+                        0x44 => i64::from_le_bytes(sr.read_bytes(8)?.try_into().unwrap()),
+                        _ => 0,
+                    };
+                    let _end = sr.read_u8()?;
+                    info.globals.push(GlobalDecl {
+                        val_type,
+                        mutable,
+                        init_i64,
+                    });
+                }
+            }
+            7 => {
+                // Export section
+                let count = sr.read_u32_leb()?;
+                info.exports.reserve(count as usize);
+                for _ in 0..count {
+                    let name = sr.read_name_into(&mut info.name_arena)?;
+                    let name_str = info.name(name).to_string();
+                    if !seen_exports.insert(name_str.clone()) {
+                        return Err(DecodeError::DuplicateExport(name_str));
+                    }
+                    let kind_byte = sr.read_u8()?;
+                    let idx = sr.read_u32_leb()?;
+                    let kind = match kind_byte {
+                        0x00 => ExportKind::Func(FuncIdx(idx)),
+                        0x01 => ExportKind::Table(TableIdx(idx)),
+                        0x02 => ExportKind::Memory(MemIdx(idx)),
+                        0x03 => ExportKind::Global(GlobalIdx(idx)),
+                        other => return Err(DecodeError::InvalidExportKind(other)),
+                    };
+                    info.exports.push(ExportDecl { name, kind });
+                }
+            }
+            8 => {
+                info.start_func = Some(FuncIdx(sr.read_u32_leb()?));
+            }
+            9 | 12 => {
+                // Element / DataCount sections (accepted)
+            }
+            10 => {
+                // Code section: record zero-copy BodySpan slices into `wasm`
+                let count = sr.read_u32_leb()?;
+                info.bodies.reserve(count as usize);
+                for _ in 0..count {
+                    let body_len = sr.read_u32_leb()? as usize;
+                    let rel_off = sr.pos;
+                    let body_slice = sr.read_bytes(body_len)?;
+                    let uses_simd128 = body_uses_simd128(body_slice);
+                    if uses_simd128 {
+                        info.any_simd128 = true;
+                    }
+                    info.bodies.push(BodySpan {
+                        offset: (sec_start + rel_off) as u32,
+                        len: body_len as u32,
+                        uses_simd128,
+                    });
+                }
+            }
+            11 => {
+                // Data section
+                let count = sr.read_u32_leb()?;
+                for _ in 0..count {
+                    let mode = sr.read_u32_leb()?;
+                    if mode == 0 {
+                        let op = sr.read_u8()?;
+                        let offset = if op == 0x41 {
+                            sr.read_i64_leb()? as u32
+                        } else {
+                            0
+                        };
+                        let _end = sr.read_u8()?;
+                        let dlen = sr.read_u32_leb()? as usize;
+                        let doff = sec_start + sr.pos;
+                        let _ = sr.read_bytes(dlen)?;
+                        info.data_segments.push(DataSegment {
+                            mem_idx: MemIdx(0),
+                            offset,
+                            data_offset: doff as u32,
+                            data_len: dlen as u32,
+                        });
+                    } else if mode == 1 {
+                        let dlen = sr.read_u32_leb()? as usize;
+                        let _ = sr.read_bytes(dlen)?;
+                    }
+                }
+            }
+            other => return Err(DecodeError::InvalidSectionId(other)),
+        }
+    }
+
+    if info.func_types.len() != info.bodies.len() {
+        return Err(DecodeError::FunctionCodeCountMismatch {
+            funcs: info.func_types.len(),
+            bodies: info.bodies.len(),
+        });
+    }
+
+    Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_add_wasm() -> Vec<u8> {
+        vec![
+            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+            // Type section: (i32, i32) -> i32
+            0x01, 0x07, 0x01, 0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7F,
+            // Func section: 1 func of type 0
+            0x03, 0x02, 0x01, 0x00,
+            // Export section: "add" -> func 0
+            0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd', 0x00, 0x00,
+            // Code section: local.get 0, local.get 1, i32.add, end
+            0x0A, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6A, 0x0B,
+        ]
+    }
+
+    #[test]
+    fn parses_valid_module_and_rejects_bad_utf8() {
+        let bytes = minimal_add_wasm();
+        let m = parse_module(&bytes).unwrap();
+        assert_eq!(m.types.len(), 1);
+        assert_eq!(m.find_export_func("add"), Some(FuncIdx(0)));
+        assert_eq!(m.bodies.len(), 1);
+        assert!(!m.any_simd128);
+
+        // Corrupt export name with invalid UTF-8 byte 0xFF
+        let mut bad = bytes.clone();
+        let pos = bad.windows(3).position(|w| w == b"add").unwrap();
+        bad[pos] = 0xFF;
+        assert!(matches!(parse_module(&bad), Err(DecodeError::InvalidUtf8 { .. })));
+    }
+}

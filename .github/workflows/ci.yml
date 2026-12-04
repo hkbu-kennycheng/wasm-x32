@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-x86_64:
+    name: Test & Benchmark (x86_64 LP64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify vendored simdutf SHA-256
+        shell: bash
+        run: |
+          cd crates/wasm-x32-simdutf/csrc
+          sha256sum -c simdutf.sha256
+
+      - name: Run workspace unit & trap tests
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: Run CLI differential, benchmark & VA soak suite
+        shell: bash
+        run: cargo run --release --bin wasm-x32-cli

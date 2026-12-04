@@ -1,0 +1,14 @@
+# Reproducible Linux x32 (ILP32 on x86_64) build & test sysroot for wasm-x32
+# Uses Cork's Gentoo x32 stage4 image (gcc/g++ -mx32, binutils >= 2.38, glibc/libstdc++ x32).
+FROM docker.io/kennycheng/gentoo-stage4:x32-systemd
+
+ENV PATH="/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+WORKDIR /work/wasm-x32
+
+# Verify x32 toolchain & C++17 -mx32 support at image build time
+RUN g++ --version && ld --version | head -n 1 && \
+    printf '#include <cstddef>\nstatic_assert(sizeof(void*)==4 && sizeof(size_t)==4);\nint main(){return 0;}\n' \
+      > /tmp/x32_check.cpp && \
+    g++ -mx32 -std=c++17 -fno-exceptions -fno-rtti /tmp/x32_check.cpp -o /tmp/x32_check && \
+    readelf -h /tmp/x32_check | grep -E "Class:.*ELF32|Machine:.*X86-64" && \
+    rm -f /tmp/x32_check.cpp /tmp/x32_check

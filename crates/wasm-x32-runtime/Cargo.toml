@@ -1,0 +1,9 @@
+[package]
+name = "wasm-x32-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wasm-x32-asm = { path = "../wasm-x32-asm" }
+wasm-x32-simdutf = { path = "../wasm-x32-simdutf" }
