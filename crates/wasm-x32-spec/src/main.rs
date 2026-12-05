@@ -556,7 +556,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                                     stats.failed += 1;
                                     if stats.failures.len() < 10 {
                                         stats.failures.push(format!(
-                                            "line {}: invoke "{}": {}",
+                                            "line {}: invoke \"{}\": {}",
                                             line + 1,
                                             invoke.name,
                                             e
