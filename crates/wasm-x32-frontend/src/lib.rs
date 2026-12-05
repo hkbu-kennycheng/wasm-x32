@@ -119,6 +119,7 @@ pub struct DataSegment {
     pub offset: u32,
     pub data_offset: u32,
     pub data_len: u32,
+    pub is_passive: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -603,10 +604,19 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             offset,
                             data_offset: doff as u32,
                             data_len: dlen as u32,
+                            is_passive: false,
                         });
                     } else if mode == 1 {
                         let dlen = sr.read_u32_leb()? as usize;
+                        let doff = sec_start + sr.pos;
                         let _ = sr.read_bytes(dlen)?;
+                        info.data_segments.push(DataSegment {
+                            mem_idx: MemIdx(0),
+                            offset: 0,
+                            data_offset: doff as u32,
+                            data_len: dlen as u32,
+                            is_passive: true,
+                        });
                     } else {
                         return Err(DecodeError::InvalidLimitsFlag(mode as u8));
                     }

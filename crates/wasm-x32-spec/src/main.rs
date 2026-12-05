@@ -19,7 +19,8 @@ struct SpecInstance {
     exports: HashMap<String, FuncIdx>,
     compiled: HashMap<u32, Result<CompiledFunction, String>>,
     _func_refs: Vec<usize>,
-    _memory: Option<LinearMemory>,
+    _memory: Option<Box<LinearMemory>>,
+    _data_segs: Box<Vec<Vec<u8>>>,
     _globals: Vec<i64>,
     _simdutf: Box<SimdUtfHelperTable>,
     vmctx: VMContext,
@@ -39,22 +40,32 @@ impl SpecInstance {
             }
         }
         let mut memory = if let Some(plan) = module.memories.first() {
-            Some(LinearMemory::new(plan.min_pages, plan.max_pages)?)
+            Some(Box::new(LinearMemory::new(plan.min_pages, plan.max_pages)?))
         } else {
             None
         };
-        if let Some(mem) = memory.as_mut() {
-            for seg in &module.data_segments {
-                let start = seg.offset as usize;
-                let len = seg.data_len as usize;
-                let src = seg.data_offset as usize;
-                if start.saturating_add(len) > mem.len() || src.saturating_add(len) > wasm.len() {
-                    return Err("active data segment out of bounds".into());
+        let mut data_segs_vec: Vec<Vec<u8>> = Vec::with_capacity(module.data_segments.len());
+        for seg in &module.data_segments {
+            let len = seg.data_len as usize;
+            let src = seg.data_offset as usize;
+            if src.saturating_add(len) > wasm.len() {
+                return Err("data segment out of bounds of wasm binary".into());
+            }
+            if seg.is_passive {
+                data_segs_vec.push(wasm[src..src + len].to_vec());
+            } else {
+                if let Some(mem) = memory.as_mut() {
+                    let start = seg.offset as usize;
+                    if start.saturating_add(len) > mem.len() {
+                        return Err("active data segment out of bounds".into());
+                    }
+                    mem.as_mut_slice()[start..start + len]
+                        .copy_from_slice(&wasm[src..src + len]);
                 }
-                mem.as_mut_slice()[start..start + len]
-                    .copy_from_slice(&wasm[src..src + len]);
+                data_segs_vec.push(Vec::new());
             }
         }
+        let mut data_segs = Box::new(data_segs_vec);
         let mut globals: Vec<i64> = module.globals.iter().map(|g| g.init_i64).collect();
         let globals_ptr = if globals.is_empty() {
             core::ptr::null_mut()
@@ -80,7 +91,11 @@ impl SpecInstance {
             compiled.insert(fi, res);
         }
         let simdutf = Box::new(SimdUtfHelperTable::resolve());
-        let mut vmctx = VMContext::new(memory.as_ref(), globals_ptr, &*simdutf);
+        let mut vmctx = VMContext::new(memory.as_deref(), globals_ptr, &*simdutf);
+        if let Some(ref mut mem) = memory {
+            vmctx.memories_ptr = (&mut **mem) as *mut LinearMemory as usize;
+        }
+        vmctx.host_helpers_ptr = (&mut *data_segs) as *mut Vec<Vec<u8>> as usize;
         if !func_refs.is_empty() {
             vmctx.func_refs_ptr = func_refs.as_ptr() as usize;
         }
@@ -91,6 +106,7 @@ impl SpecInstance {
             compiled,
             _func_refs: func_refs,
             _memory: memory,
+            _data_segs: data_segs,
             _globals: globals,
             _simdutf: simdutf,
             vmctx,

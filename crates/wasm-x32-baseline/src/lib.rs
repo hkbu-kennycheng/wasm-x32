@@ -21,7 +21,7 @@
 
 use wasm_x32_asm::{Assembler, Cond, Gpr, Label, TrapCode, Xmm};
 use wasm_x32_frontend::{FuncIdx, ImportKind, ModuleInfo, ValType};
-use wasm_x32_runtime::{ExecutableCode, VMContext};
+use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_grow, wasm_x32_memory_init, ExecutableCode, VMContext};
 use wasm_x32_simdutf::x32_simdutf_validate_utf8;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -671,7 +671,7 @@ pub fn compile_function(
                         }
                     }
                 }
-                0x0C | 0x0D | 0x10 | 0x20..=0x24 | 0x3F => { let _ = r.read_u32_leb()?; }
+                0x0C | 0x0D | 0x10 | 0x20..=0x24 | 0x3F | 0x40 => { let _ = r.read_u32_leb()?; }
                 0x0E => {
                     let count = r.read_u32_leb()?;
                     for _ in 0..=count { let _ = r.read_u32_leb()?; }
@@ -685,15 +685,39 @@ pub fn compile_function(
                     if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
                     let _ = r.read_u32_leb()?;
                 }
-                0x41 => { let _ = r.read_i32_leb()?; }
+                0x40 => {
+                let mem_idx = r.read_u32_leb()?;
+                if mem_idx != 0 { return Err("multi-memory not supported".into()); }
+                a.pop(Gpr::Rsi);
+                a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                a.call_external(wasm_x32_memory_grow as *const () as usize);
+                a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                #[cfg(target_pointer_width = "32")]
+                {
+                    a.mov_rm32(Gpr::R14, Gpr::R12, VMContext::OFF_MEM0_BASE);
+                    a.mov_rm32(Gpr::R15, Gpr::R12, VMContext::OFF_MEM0_LEN);
+                }
+                #[cfg(target_pointer_width = "64")]
+                {
+                    a.mov_rm64(Gpr::R14, Gpr::R12, VMContext::OFF_MEM0_BASE);
+                    a.mov_rm64(Gpr::R15, Gpr::R12, VMContext::OFF_MEM0_LEN);
+                }
+                a.push(Gpr::Rax);
+            }
+            0x41 => { let _ = r.read_i32_leb()?; }
                 0x42 => { let _ = r.read_i64_leb()?; }
                 0x43 => { let _ = r.read_bytes(4)?; }
                 0x44 => { let _ = r.read_bytes(8)?; }
                 0x00 | 0x01 | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 => {}
                 0xFC => {
                     let sub = r.read_u32_leb()?;
-                    if sub > 7 {
-                        return Err(format!("unsupported 0xFC sub-opcode {}", sub));
+                    match sub {
+                        0..=7 => {}
+                        8 | 10 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
+                        9 | 11 => { let _ = r.read_u32_leb()?; }
+                        _ => return Err(format!("unsupported 0xFC sub-opcode {}", sub)),
                     }
                 }
                 0xFD => {
@@ -1784,6 +1808,66 @@ pub fn compile_function(
                     5 => emit_unary_helper(&mut a, wasm_i64_trunc_sat_f32_u as *const () as usize),
                     6 => emit_unary_helper(&mut a, wasm_i64_trunc_sat_f64_s as *const () as usize),
                     7 => emit_unary_helper(&mut a, wasm_i64_trunc_sat_f64_u as *const () as usize),
+                    8 => {
+                        let data_idx = r.read_u32_leb()?;
+                        let mem_idx = r.read_u32_leb()?;
+                        if mem_idx != 0 { return Err("multi-memory not supported".into()); }
+                        a.pop(Gpr::R8);  // len
+                        a.pop(Gpr::Rcx); // src
+                        a.pop(Gpr::Rdx); // dst
+                        stack_height = stack_height.saturating_sub(3);
+                        a.mov_ri32(Gpr::Rsi, data_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_memory_init as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_oob);
+                        need_oob_stub = true;
+                    }
+                    9 => {
+                        let data_idx = r.read_u32_leb()?;
+                        a.mov_ri32(Gpr::Rsi, data_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_data_drop as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                    }
+                    10 => {
+                        let dst_mem = r.read_u32_leb()?;
+                        let src_mem = r.read_u32_leb()?;
+                        if dst_mem != 0 || src_mem != 0 { return Err("multi-memory not supported".into()); }
+                        a.pop(Gpr::Rcx); // len
+                        a.pop(Gpr::Rdx); // src
+                        a.pop(Gpr::Rsi); // dst
+                        stack_height = stack_height.saturating_sub(3);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_memory_copy as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_oob);
+                        need_oob_stub = true;
+                    }
+                    11 => {
+                        let mem_idx = r.read_u32_leb()?;
+                        if mem_idx != 0 { return Err("multi-memory not supported".into()); }
+                        a.pop(Gpr::Rcx); // len
+                        a.pop(Gpr::Rdx); // val
+                        a.pop(Gpr::Rsi); // dst
+                        stack_height = stack_height.saturating_sub(3);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_memory_fill as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_oob);
+                        need_oob_stub = true;
+                    }
                     other => return Err(format!("unsupported 0xFC sub-opcode {}", other)),
                 }
             }
