@@ -460,6 +460,7 @@ fn main() {
         total_skipped
     );
     println!("{}", summary);
+    println!("::notice title=wasm-x32-spec::{}", summary);
     report_lines.push(summary);
 
     if let Some(rp) = report_path {
