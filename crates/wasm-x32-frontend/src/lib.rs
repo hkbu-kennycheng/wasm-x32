@@ -664,6 +664,49 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                                 is_passive: false,
                             });
                         }
+                        4 | 5 | 6 | 7 => {
+                            let is_passive = flags == 5 || flags == 7;
+                            let table_idx = if flags == 6 { sr.read_u32_leb()? } else { 0 };
+                            let offset = if !is_passive {
+                                let op = sr.read_u8()?;
+                                if op != 0x41 { return Err(DecodeError::InvalidTypeTag(op)); }
+                                let off = sr.read_i64_leb()? as u32;
+                                let end_op = sr.read_u8()?;
+                                if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
+                                off
+                            } else {
+                                0
+                            };
+                            if flags != 4 {
+                                let _reftype = sr.read_u8()?;
+                            }
+                            let n = sr.read_u32_leb()?;
+                            let mut funcs = Vec::with_capacity(n as usize);
+                            for _ in 0..n {
+                                let eop = sr.read_u8()?;
+                                match eop {
+                                    0xD2 => {
+                                        let fi = sr.read_u32_leb()?;
+                                        let end_op = sr.read_u8()?;
+                                        if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
+                                        funcs.push(fi);
+                                    }
+                                    0xD0 => {
+                                        let _ht = sr.read_u8()?;
+                                        let end_op = sr.read_u8()?;
+                                        if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
+                                        funcs.push(u32::MAX);
+                                    }
+                                    other_op => return Err(DecodeError::InvalidTypeTag(other_op)),
+                                }
+                            }
+                            info.elem_segments.push(ElemSegment {
+                                table_idx,
+                                offset,
+                                func_indices: funcs,
+                                is_passive,
+                            });
+                        }
                         other => return Err(DecodeError::InvalidLimitsFlag(other as u8)),
                     }
                 }

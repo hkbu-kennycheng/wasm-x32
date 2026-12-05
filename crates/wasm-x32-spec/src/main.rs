@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use wasm_x32_baseline::{compile_function, CompileOptions, CompiledFunction};
-use wasm_x32_frontend::{parse_module, ExportKind, FuncIdx, ModuleInfo, ValType};
+use wasm_x32_frontend::{parse_module, ExportKind, FuncIdx, ImportKind, ModuleInfo, ValType};
 use wasm_x32_runtime::{invoke_jit_args, invoke_jit_args_v128, LinearMemory, RuntimeTables, VMContext};
 use wasm_x32_simdutf::SimdUtfHelperTable;
 use wast::core::{NanPattern, V128Pattern, WastArgCore, WastRetCore};
@@ -29,10 +29,32 @@ struct SpecInstance {
 }
 
 impl SpecInstance {
-    fn from_wasm(wasm: Vec<u8>) -> Result<Self, String> {
+    fn from_wasm(
+        wasm: Vec<u8>,
+        registered_funcs: &HashMap<(String, String), (usize, u64)>,
+    ) -> Result<Self, String> {
         let module = parse_module(&wasm).map_err(|e| format!("parse_module: {}", e))?;
-        if !module.imports.is_empty() || module.start_func.is_some() || module.memories.len() > 1 {
-            return Err("unsupported module imports/start/multi-memory".into());
+        if module.start_func.is_some() || module.memories.len() > 1 {
+            return Err("unsupported module start/multi-memory".into());
+        }
+        let mut imported_func_ptrs: Vec<usize> = Vec::new();
+        for imp in &module.imports {
+            match imp.kind {
+                ImportKind::Func(ti) => {
+                    let key = (module.name(imp.module).to_string(), module.name(imp.field).to_string());
+                    let Some(&(ptr, hash)) = registered_funcs.get(&key) else {
+                        return Err(format!("unresolved func import {:?}.{:?}", key.0, key.1));
+                    };
+                    let Some(ft) = module.types.get(ti.0 as usize) else {
+                        return Err("invalid import type".into());
+                    };
+                    if ft.canonical_hash() != hash || ptr == 0 {
+                        return Err("import type mismatch or uncompiled".into());
+                    }
+                    imported_func_ptrs.push(ptr);
+                }
+                _ => return Err("unsupported non-func import".into()),
+            }
         }
         let mut exports = HashMap::new();
         for exp in &module.exports {
@@ -75,6 +97,9 @@ impl SpecInstance {
         };
         let total_funcs = module.num_imported_funcs as usize + module.bodies.len();
         let mut func_refs = vec![0usize; total_funcs];
+        for (i, &ptr) in imported_func_ptrs.iter().enumerate() {
+            func_refs[i] = ptr;
+        }
         let mut compiled = HashMap::new();
         for local_i in 0..module.bodies.len() {
             let fi = module.num_imported_funcs + local_i as u32;
@@ -96,8 +121,11 @@ impl SpecInstance {
             .iter()
             .map(|t| vec![u32::MAX; t.min as usize])
             .collect();
+        let mut elem_segs_rt: Vec<Vec<u32>> = Vec::with_capacity(module.elem_segments.len());
         for es in &module.elem_segments {
-            if !es.is_passive {
+            if es.is_passive {
+                elem_segs_rt.push(es.func_indices.clone());
+            } else {
                 let Some(tbl) = tables_vec.get_mut(es.table_idx as usize) else {
                     return Err("active elem segment table out of bounds".into());
                 };
@@ -108,6 +136,7 @@ impl SpecInstance {
                 for (i, &fi) in es.func_indices.iter().enumerate() {
                     tbl[start + i] = fi;
                 }
+                elem_segs_rt.push(Vec::new());
             }
         }
         let mut func_type_hashes = vec![0u64; total_funcs];
@@ -118,6 +147,7 @@ impl SpecInstance {
         }
         let mut rt_tables = Box::new(RuntimeTables {
             tables: tables_vec,
+            elem_segments: elem_segs_rt,
             func_type_hashes,
             func_refs: if func_refs.is_empty() { core::ptr::null() } else { func_refs.as_ptr() },
             num_funcs: total_funcs,
@@ -158,6 +188,12 @@ impl SpecInstance {
         while let Some(fi) = stack.pop() {
             if !visited.insert(fi) {
                 continue;
+            }
+            if fi < self.module.num_imported_funcs {
+                if self._func_refs.get(fi as usize).copied().unwrap_or(0) != 0 {
+                    continue;
+                }
+                return false;
             }
             match self.compiled.get(&fi) {
                 Some(Ok(cf)) => {
@@ -359,6 +395,8 @@ fn run_wast_file(path: &Path) -> FileStats {
 
     let mut current: Option<SpecInstance> = None;
     let mut named: HashMap<String, SpecInstance> = HashMap::new();
+    let mut registered_funcs: HashMap<(String, String), (usize, u64)> = HashMap::new();
+    let mut _kept_instances: Vec<SpecInstance> = Vec::new();
 
     for directive in wast.directives {
         match directive {
@@ -368,10 +406,10 @@ fn run_wast_file(path: &Path) -> FileStats {
                     _ => None,
                 };
                 match qwat.encode() {
-                    Ok(bytes) => match SpecInstance::from_wasm(bytes) {
+                    Ok(bytes) => match SpecInstance::from_wasm(bytes, &registered_funcs) {
                         Ok(inst) => {
                             if let Some(n) = id_name {
-                                if let Ok(inst2) = SpecInstance::from_wasm(inst.wasm.clone()) {
+                                if let Ok(inst2) = SpecInstance::from_wasm(inst.wasm.clone(), &registered_funcs) {
                                     named.insert(n, inst2);
                                 }
                             }
@@ -393,6 +431,27 @@ fn run_wast_file(path: &Path) -> FileStats {
                                 inst.tainted = true;
                             }
                         }
+                    }
+                }
+            }
+            WastDirective::Register { name, module, .. } => {
+                let src_wasm = if let Some(id) = module {
+                    named.get(id.name()).filter(|i| !i.has_mutable_state()).map(|i| i.wasm.clone())
+                } else {
+                    current.as_ref().filter(|i| !i.has_mutable_state()).map(|i| i.wasm.clone())
+                };
+                if let Some(bytes) = src_wasm {
+                    if let Ok(kept) = SpecInstance::from_wasm(bytes, &registered_funcs) {
+                        for (exp_name, &fi) in &kept.exports {
+                            if kept.all_callees_ready(fi.0) {
+                                let ptr = kept._func_refs.get(fi.0 as usize).copied().unwrap_or(0);
+                                let hash = kept._tables.func_type_hashes.get(fi.0 as usize).copied().unwrap_or(0);
+                                if ptr != 0 {
+                                    registered_funcs.insert((name.to_string(), exp_name.clone()), (ptr, hash));
+                                }
+                            }
+                        }
+                        _kept_instances.push(kept);
                     }
                 }
             }

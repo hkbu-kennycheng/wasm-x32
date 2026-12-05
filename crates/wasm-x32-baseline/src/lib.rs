@@ -21,7 +21,7 @@
 
 use wasm_x32_asm::{Assembler, Cond, Gpr, Label, TrapCode, Xmm};
 use wasm_x32_frontend::{FuncIdx, ImportKind, ModuleInfo, ValType};
-use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_resolve_call_indirect, ExecutableCode, VMContext};
+use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_elem_drop, wasm_x32_resolve_call_indirect, wasm_x32_table_copy, wasm_x32_table_init, ExecutableCode, VMContext};
 use wasm_x32_simdutf::x32_simdutf_validate_utf8;
 
 mod simd;
@@ -743,19 +743,19 @@ pub fn compile_function(
                     let sub = r.read_u32_leb()?;
                     match sub {
                         0..=7 => {}
-                        8 | 10 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
-                        9 | 11 => { let _ = r.read_u32_leb()?; }
+                        8 | 10 | 12 | 14 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
+                        9 | 11 | 13 => { let _ = r.read_u32_leb()?; }
                         _ => return Err(format!("unsupported 0xFC sub-opcode {}", sub)),
                     }
                 }
                 0xFD => {
                     let simd_op = r.read_u32_leb()?;
                     match simd_op {
-                        0 | 11 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
-                        12 => { let _ = r.read_bytes(16)?; }
-                        15..=20 => {}
-                        21 | 22 | 24 | 25 | 27 | 29 | 31 | 33 => { let _ = r.read_u8()?; }
-                        op if simd::is_supported_unop(op) || simd::is_supported_binop(op) || simd::is_supported_v128_to_i32(op) => {}
+                        0..=11 | 92 | 93 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
+                        12 | 13 => { let _ = r.read_bytes(16)?; }
+                        15..=20 | 82 => {}
+                        21..=34 => { let _ = r.read_u8()?; }
+                        op if simd::is_supported_unop(op) || simd::is_supported_binop(op) || simd::is_supported_shift(op) || simd::is_supported_v128_to_i32(op) => {}
                         other => return Err(format!("unsupported simd128 opcode 0xFD {}", other)),
                     }
                 }
@@ -924,7 +924,7 @@ pub fn compile_function(
                         a.vzeroupper();
                     }
                     a.call_external(wasm_x32_bench_end_trampoline as *const () as usize);
-                } else if target_fn >= module.num_imported_funcs {
+                } else if module.func_type_of(FuncIdx(target_fn)).is_some() {
                     let callee_ty = module
                         .func_type_of(FuncIdx(target_fn))
                         .ok_or_else(|| format!("missing callee type for func {}", target_fn))?;
@@ -2017,6 +2017,51 @@ pub fn compile_function(
                         a.jcc(Cond::E, trap_oob);
                         need_oob_stub = true;
                     }
+                    12 => {
+                        let elem_idx = r.read_u32_leb()?;
+                        let table_idx = r.read_u32_leb()?;
+                        a.pop(Gpr::R9);  // len
+                        a.pop(Gpr::R8);  // src
+                        a.pop(Gpr::Rcx); // dst
+                        stack_height = stack_height.saturating_sub(3);
+                        a.mov_ri32(Gpr::Rdx, table_idx as i32);
+                        a.mov_ri32(Gpr::Rsi, elem_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_table_init as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_oob);
+                        need_oob_stub = true;
+                    }
+                    13 => {
+                        let elem_idx = r.read_u32_leb()?;
+                        a.mov_ri32(Gpr::Rsi, elem_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_elem_drop as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                    }
+                    14 => {
+                        let dst_tbl = r.read_u32_leb()?;
+                        let src_tbl = r.read_u32_leb()?;
+                        a.pop(Gpr::R9);  // len
+                        a.pop(Gpr::R8);  // src
+                        a.pop(Gpr::Rcx); // dst
+                        stack_height = stack_height.saturating_sub(3);
+                        a.mov_ri32(Gpr::Rdx, src_tbl as i32);
+                        a.mov_ri32(Gpr::Rsi, dst_tbl as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_table_copy as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_oob);
+                        need_oob_stub = true;
+                    }
                     other => return Err(format!("unsupported 0xFC sub-opcode {}", other)),
                 }
             }
@@ -2121,6 +2166,95 @@ pub fn compile_function(
                         a.push(Gpr::Rax);
                         stack_height = stack_height.saturating_sub(1);
                         last_was_v128 = false;
+                    }
+                    1..=10 | 92 | 93 => {
+                        let align = r.read_u32_leb()?;
+                        if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
+                        let offset = r.read_u32_leb()?;
+                        let size: u64 = match simd_op {
+                            7 => 1,
+                            8 => 2,
+                            9 | 92 => 4,
+                            _ => 8,
+                        };
+                        a.pop(Gpr::R11);
+                        let disp = emit_mem_check(&mut a, offset, size, &mut need_oob_stub);
+                        match size {
+                            1 => a.movzx_rm8_idx(Gpr::Rsi, Gpr::R14, Gpr::R11, disp, false),
+                            2 => a.movzx_rm16_idx(Gpr::Rsi, Gpr::R14, Gpr::R11, disp, false),
+                            4 => a.mov_rm32_idx(Gpr::Rsi, Gpr::R14, Gpr::R11, disp),
+                            _ => a.mov_rm64_idx(Gpr::Rsi, Gpr::R14, Gpr::R11, disp),
+                        }
+                        a.sub_ri64(Gpr::Rsp, 16);
+                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp);
+                        a.mov_ri32(Gpr::Rdi, simd_op as i32);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(simd::simd_load_transform as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        stack_height += 1;
+                        prev_was_v128 = last_was_v128;
+                        last_was_v128 = true;
+                    }
+                    13 => {
+                        let lanes = r.read_bytes(16)?;
+                        let lo = u64::from_le_bytes(lanes[0..8].try_into().unwrap());
+                        let hi = u64::from_le_bytes(lanes[8..16].try_into().unwrap());
+                        a.mov_rr64(Gpr::Rdi, Gpr::Rsp);
+                        a.add_ri64(Gpr::Rdi, 16); // a_ptr (in-place out)
+                        a.mov_rr64(Gpr::Rsi, Gpr::Rsp); // b_ptr
+                        a.mov_ri64(Gpr::Rdx, lo);
+                        a.mov_ri64(Gpr::Rcx, hi);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(simd::simd_shuffle as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.add_ri64(Gpr::Rsp, 16);
+                        stack_height = stack_height.saturating_sub(2);
+                        prev_was_v128 = last_was_v128;
+                        last_was_v128 = true;
+                    }
+                    23 | 26 | 28 | 30 | 32 | 34 => {
+                        let lane = r.read_u8()?;
+                        a.pop(Gpr::Rdx); // val
+                        a.mov_rr64(Gpr::Rcx, Gpr::Rsp); // ptr
+                        a.mov_ri32(Gpr::Rsi, lane as i32);
+                        a.mov_ri32(Gpr::Rdi, simd_op as i32);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(simd::simd_replace_lane as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        stack_height = stack_height.saturating_sub(1);
+                        prev_was_v128 = last_was_v128;
+                        last_was_v128 = true;
+                    }
+                    82 => {
+                        // v128.bitselect: c at [rsp], b at [rsp+16], a at [rsp+32]
+                        a.mov_rr64(Gpr::Rdi, Gpr::Rsp);
+                        a.add_ri64(Gpr::Rdi, 32);
+                        a.mov_rr64(Gpr::Rsi, Gpr::Rsp);
+                        a.add_ri64(Gpr::Rsi, 16);
+                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(simd::simd_bitselect as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.add_ri64(Gpr::Rsp, 32);
+                        stack_height = stack_height.saturating_sub(4);
+                        prev_was_v128 = last_was_v128;
+                        last_was_v128 = true;
+                    }
+                    op if simd::is_supported_shift(op) => {
+                        a.pop(Gpr::Rsi); // shift
+                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp); // ptr
+                        a.mov_ri32(Gpr::Rdi, op as i32);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(simd::simd_shift as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        stack_height = stack_height.saturating_sub(1);
+                        prev_was_v128 = last_was_v128;
+                        last_was_v128 = true;
                     }
                     other => return Err(format!("unsupported simd128 opcode 0xFD {}", other)),
                 }

@@ -1197,9 +1197,75 @@ pub extern "C" fn wasm_x32_data_drop(vmctx: *mut VMContext, seg_idx: u32) {
 
 pub struct RuntimeTables {
     pub tables: Vec<Vec<u32>>,
+    pub elem_segments: Vec<Vec<u32>>,
     pub func_type_hashes: Vec<u64>,
     pub func_refs: *const usize,
     pub num_funcs: usize,
+}
+
+pub extern "C" fn wasm_x32_table_init(
+    vmctx: *mut VMContext,
+    elem_idx: u32,
+    table_idx: u32,
+    dst: u32,
+    src: u32,
+    len: u32,
+) -> u32 {
+    if vmctx.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return 0; }
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let Some(elem) = rt.elem_segments.get(elem_idx as usize) else { return 0; };
+    let Some(tbl) = rt.tables.get_mut(table_idx as usize) else { return 0; };
+    if (src as u64) + (len as u64) > (elem.len() as u64) || (dst as u64) + (len as u64) > (tbl.len() as u64) {
+        return 0;
+    }
+    let s = src as usize;
+    let d = dst as usize;
+    let n = len as usize;
+    tbl[d..d + n].copy_from_slice(&elem[s..s + n]);
+    1
+}
+
+pub extern "C" fn wasm_x32_elem_drop(vmctx: *mut VMContext, elem_idx: u32) {
+    if vmctx.is_null() { return; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return; }
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    if let Some(elem) = rt.elem_segments.get_mut(elem_idx as usize) {
+        elem.clear();
+    }
+}
+
+pub extern "C" fn wasm_x32_table_copy(
+    vmctx: *mut VMContext,
+    dst_tbl: u32,
+    src_tbl: u32,
+    dst: u32,
+    src: u32,
+    len: u32,
+) -> u32 {
+    if vmctx.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return 0; }
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let (Some(dt_len), Some(st_len)) = (
+        rt.tables.get(dst_tbl as usize).map(|t| t.len()),
+        rt.tables.get(src_tbl as usize).map(|t| t.len()),
+    ) else { return 0; };
+    if (dst as u64) + (len as u64) > (dt_len as u64) || (src as u64) + (len as u64) > (st_len as u64) {
+        return 0;
+    }
+    let s = src as usize;
+    let d = dst as usize;
+    let n = len as usize;
+    if dst_tbl == src_tbl {
+        rt.tables[dst_tbl as usize].copy_within(s..s + n, d);
+    } else {
+        let tmp = rt.tables[src_tbl as usize][s..s + n].to_vec();
+        rt.tables[dst_tbl as usize][d..d + n].copy_from_slice(&tmp);
+    }
+    1
 }
 
 pub extern "C" fn wasm_x32_resolve_call_indirect(
