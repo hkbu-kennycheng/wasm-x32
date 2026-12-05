@@ -237,6 +237,18 @@ struct ControlFrame {
     kind: BlockKind,
     start_label: Label,
     end_label: Label,
+    stack_height: usize,
+    result_count: usize,
+    parent_unreachable: bool,
+}
+
+impl ControlFrame {
+    fn branch_arity(&self) -> usize {
+        match self.kind {
+            BlockKind::Loop => 0,
+            _ => self.result_count,
+        }
+    }
 }
 
 /// Compile a single function in `module` using the Tier-1 single-pass baseline JIT.
@@ -273,12 +285,14 @@ pub fn compile_function(
             0x7E => ValType::I64,
             0x7D => ValType::F32,
             0x7C => ValType::F64,
-            0x7B => ValType::V128,
-            _ => ValType::I64,
+            other => return Err(format!("unsupported local valtype 0x{:02X}", other)),
         };
         for _ in 0..count {
             locals.push(vt);
         }
+    }
+    if ftype.params.iter().any(|v| !matches!(v, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64)) {
+        return Err("unsupported non-scalar param type".into());
     }
 
     // Resolve direct JIT intrinsic imports (`env::utf8_validate`, `bench::start`, `bench::end`)
@@ -343,11 +357,64 @@ pub fn compile_function(
     let fn_end = a.create_label();
     let fn_start = a.create_label();
     a.bind_label(fn_start);
+    if ftype.results.len() > 1 {
+        return Err("multi-value function results not supported".into());
+    }
     let mut ctrl: Vec<ControlFrame> = vec![ControlFrame {
         kind: BlockKind::Function,
         start_label: fn_start,
         end_label: fn_end,
+        stack_height: 0,
+        result_count: ftype.results.len(),
+        parent_unreachable: false,
     }];
+    let mut stack_height: usize = 0;
+    let mut unreachable_code = false;
+
+    let parse_block_results = |r: &mut BodyReader<'_>, module: &ModuleInfo| -> Result<usize, String> {
+        let bt = r.read_i64_leb()?;
+        if bt == -64 {
+            // 0x40 empty block type
+            Ok(0)
+        } else if matches!(bt, -1 | -2 | -3 | -4) {
+            // i32 (-1/0x7F), i64 (-2/0x7E), f32 (-3/0x7D), f64 (-4/0x7C)
+            Ok(1)
+        } else if bt >= 0 {
+            let t = module
+                .types
+                .get(bt as usize)
+                .ok_or_else(|| format!("invalid block type index {}", bt))?;
+            if !t.params.is_empty() || t.results.len() > 1 {
+                return Err("multi-value or param block type not supported".into());
+            }
+            if t.results.iter().any(|v| matches!(v, ValType::V128 | ValType::FuncRef | ValType::ExternRef)) {
+                return Err("non-scalar block result not supported".into());
+            }
+            Ok(t.results.len())
+        } else {
+            Err(format!("unsupported block type {}", bt))
+        }
+    };
+
+    let emit_unwind_and_jmp = |a: &mut Assembler, target_frame: &ControlFrame| {
+        let target_label = match target_frame.kind {
+            BlockKind::Loop => target_frame.start_label,
+            _ => target_frame.end_label,
+        };
+        let arity = target_frame.branch_arity();
+        let target_off = frame_size + (target_frame.stack_height as i32) * 8;
+        if arity == 1 {
+            a.pop(Gpr::Rax);
+        }
+        a.mov_rr64(Gpr::Rsp, Gpr::Rbp);
+        if target_off > 0 {
+            a.sub_ri64(Gpr::Rsp, target_off);
+        }
+        if arity == 1 {
+            a.push(Gpr::Rax);
+        }
+        a.jmp(target_label);
+    };
     let trap_oob = a.create_label();
     let mut need_oob_stub = false;
     let trap_overflow = a.create_label();
@@ -374,17 +441,96 @@ pub fn compile_function(
 
     while r.remaining() > 0 {
         let op = r.read_u8()?;
+        if unreachable_code {
+            match op {
+                0x02 | 0x03 | 0x04 => {
+                    let rc = parse_block_results(&mut r, module)?;
+                    let s = a.create_label();
+                    let e = a.create_label();
+                    let kind = match op {
+                        0x02 => BlockKind::Block,
+                        0x03 => BlockKind::Loop,
+                        _ => BlockKind::If { else_label: None },
+                    };
+                    ctrl.push(ControlFrame {
+                        kind,
+                        start_label: s,
+                        end_label: e,
+                        stack_height,
+                        result_count: rc,
+                        parent_unreachable: true,
+                    });
+                }
+                0x05 => {
+                    if let Some(frame) = ctrl.last_mut() {
+                        if !frame.parent_unreachable {
+                            if let BlockKind::If { else_label } = &mut frame.kind {
+                                if let Some(el) = else_label.take() {
+                                    a.bind_label(el);
+                                }
+                            }
+                            stack_height = frame.stack_height;
+                            unreachable_code = false;
+                        }
+                    }
+                }
+                0x0B => {
+                    if let Some(frame) = ctrl.pop() {
+                        if !frame.parent_unreachable {
+                            if let BlockKind::If { else_label: Some(el) } = frame.kind {
+                                a.bind_label(el);
+                            }
+                            a.bind_label(frame.end_label);
+                            stack_height = frame.stack_height + frame.result_count;
+                            unreachable_code = false;
+                        }
+                    }
+                }
+                0x0C | 0x0D | 0x10 | 0x20..=0x24 | 0x3F => { let _ = r.read_u32_leb()?; }
+                0x0E => {
+                    let count = r.read_u32_leb()?;
+                    for _ in 0..=count { let _ = r.read_u32_leb()?; }
+                }
+                0x1C => {
+                    let n = r.read_u32_leb()?;
+                    for _ in 0..n { let _ = r.read_u8()?; }
+                }
+                0x28..=0x3E => {
+                    let align = r.read_u32_leb()?;
+                    if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
+                    let _ = r.read_u32_leb()?;
+                }
+                0x41 => { let _ = r.read_i32_leb()?; }
+                0x42 => { let _ = r.read_i64_leb()?; }
+                0x43 => { let _ = r.read_bytes(4)?; }
+                0x44 => { let _ = r.read_bytes(8)?; }
+                0x00 | 0x01 | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 => {}
+                0xFD => {
+                    let simd_op = r.read_u32_leb()?;
+                    match simd_op {
+                        0 | 11 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
+                        12 => { let _ = r.read_bytes(16)?; }
+                        27 => { let _ = r.read_u8()?; }
+                        14 | 78 | 80 | 81 | 174 | 177 | 181 | 228 | 230 => {}
+                        other => return Err(format!("unsupported simd128 opcode 0xFD {}", other)),
+                    }
+                }
+                other => return Err(format!("unsupported Wasm opcode 0x{:02X}", other)),
+            }
+            continue;
+        }
         match op {
             0x00 => {
                 // unreachable
                 a.ud2(TrapCode::Unreachable);
+                unreachable_code = true;
             }
             0x01 => {
                 // nop
             }
             0x02 => {
                 // block
-                let _bt = r.read_u8()?;
+                let rc = parse_block_results(&mut r, module)?;
                 let s = a.create_label();
                 let e = a.create_label();
                 a.bind_label(s);
@@ -392,11 +538,14 @@ pub fn compile_function(
                     kind: BlockKind::Block,
                     start_label: s,
                     end_label: e,
+                    stack_height,
+                    result_count: rc,
+                    parent_unreachable: false,
                 });
             }
             0x03 => {
                 // loop
-                let _bt = r.read_u8()?;
+                let rc = parse_block_results(&mut r, module)?;
                 let s = a.create_label();
                 let e = a.create_label();
                 a.bind_label(s);
@@ -404,15 +553,19 @@ pub fn compile_function(
                     kind: BlockKind::Loop,
                     start_label: s,
                     end_label: e,
+                    stack_height,
+                    result_count: rc,
+                    parent_unreachable: false,
                 });
             }
             0x04 => {
                 // if
-                let _bt = r.read_u8()?;
+                let rc = parse_block_results(&mut r, module)?;
                 let s = a.create_label();
                 let else_l = a.create_label();
                 let e = a.create_label();
                 a.pop(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
                 a.test_rr32(Gpr::Rax, Gpr::Rax);
                 a.jcc(Cond::E, else_l);
                 a.bind_label(s);
@@ -422,6 +575,9 @@ pub fn compile_function(
                     },
                     start_label: s,
                     end_label: e,
+                    stack_height,
+                    result_count: rc,
+                    parent_unreachable: false,
                 });
             }
             0x05 => {
@@ -433,6 +589,7 @@ pub fn compile_function(
                             a.bind_label(el);
                         }
                     }
+                    stack_height = frame.stack_height;
                 }
             }
             0x0B => {
@@ -445,33 +602,35 @@ pub fn compile_function(
                         a.bind_label(el);
                     }
                     a.bind_label(frame.end_label);
+                    stack_height = frame.stack_height + frame.result_count;
                 }
             }
             0x0C => {
                 // br depth
                 let depth = r.read_u32_leb()? as usize;
                 let idx = ctrl.len().saturating_sub(1 + depth);
-                let target = match ctrl[idx].kind {
-                    BlockKind::Loop => ctrl[idx].start_label,
-                    _ => ctrl[idx].end_label,
-                };
-                a.jmp(target);
+                let target_frame = ctrl[idx];
+                emit_unwind_and_jmp(&mut a, &target_frame);
+                unreachable_code = true;
             }
             0x0D => {
                 // br_if depth
                 let depth = r.read_u32_leb()? as usize;
                 let idx = ctrl.len().saturating_sub(1 + depth);
-                let target = match ctrl[idx].kind {
-                    BlockKind::Loop => ctrl[idx].start_label,
-                    _ => ctrl[idx].end_label,
-                };
-                a.pop(Gpr::Rax);
-                a.test_rr32(Gpr::Rax, Gpr::Rax);
-                a.jcc(Cond::Ne, target);
+                let target_frame = ctrl[idx];
+                let skip_l = a.create_label();
+                a.pop(Gpr::Rdx);
+                stack_height = stack_height.saturating_sub(1);
+                a.test_rr32(Gpr::Rdx, Gpr::Rdx);
+                a.jcc(Cond::E, skip_l);
+                emit_unwind_and_jmp(&mut a, &target_frame);
+                a.bind_label(skip_l);
             }
             0x0F => {
                 // return
-                a.jmp(fn_end);
+                let fn_frame = ctrl[0];
+                emit_unwind_and_jmp(&mut a, &fn_frame);
+                unreachable_code = true;
             }
             0x10 => {
                 // call func_idx — direct JIT intrinsic fast path for env::utf8_validate!
@@ -501,6 +660,7 @@ pub fn compile_function(
                     a.mov_ri32(Gpr::R11, 1);
                     a.and_rr32(Gpr::Rax, Gpr::R11);
                     a.push(Gpr::Rax);
+                    stack_height = stack_height.saturating_sub(1);
                 } else if Some(target_fn) == bench_start_import {
                     if a.used_vex {
                         a.vzeroupper();
@@ -523,26 +683,26 @@ pub fn compile_function(
                     targets.push(r.read_u32_leb()? as usize);
                 }
                 let default_depth = r.read_u32_leb()? as usize;
-                let resolve_target = |depth: usize| -> Label {
-                    let idx = ctrl.len().saturating_sub(1 + depth);
-                    match ctrl[idx].kind {
-                        BlockKind::Loop => ctrl[idx].start_label,
-                        _ => ctrl[idx].end_label,
-                    }
-                };
-                a.pop(Gpr::Rax);
+                a.pop(Gpr::Rcx);
+                stack_height = stack_height.saturating_sub(1);
                 for (i, &d) in targets.iter().enumerate() {
                     let next_chk = a.create_label();
-                    a.cmp_ri32(Gpr::Rax, i as i32);
+                    a.cmp_ri32(Gpr::Rcx, i as i32);
                     a.jcc(Cond::Ne, next_chk);
-                    a.jmp(resolve_target(d));
+                    let idx = ctrl.len().saturating_sub(1 + d);
+                    let tf = ctrl[idx];
+                    emit_unwind_and_jmp(&mut a, &tf);
                     a.bind_label(next_chk);
                 }
-                a.jmp(resolve_target(default_depth));
+                let def_idx = ctrl.len().saturating_sub(1 + default_depth);
+                let def_tf = ctrl[def_idx];
+                emit_unwind_and_jmp(&mut a, &def_tf);
+                unreachable_code = true;
             }
             0x1A => {
                 // drop
                 a.pop(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x1B | 0x1C => {
                 // select / typed select: pops cond, val2, val1 -> pushes cond ? val1 : val2
@@ -558,18 +718,21 @@ pub fn compile_function(
                 a.test_rr32(Gpr::Rdx, Gpr::Rdx);
                 a.cmovcc64(Cond::E, Gpr::Rax, Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(2);
             }
             0x20 => {
                 // local.get
                 let idx = r.read_u32_leb()?;
                 a.mov_rm64(Gpr::Rax, Gpr::Rbp, local_off(idx));
                 a.push(Gpr::Rax);
+                stack_height += 1;
             }
             0x21 => {
                 // local.set
                 let idx = r.read_u32_leb()?;
                 a.pop(Gpr::Rax);
                 a.mov_mr64(Gpr::Rbp, local_off(idx), Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x22 => {
                 // local.tee
@@ -580,17 +743,21 @@ pub fn compile_function(
             0x23 => {
                 // global.get
                 let idx = r.read_u32_leb()?;
+                if idx as usize >= module.globals.len() { return Err("global index out of bounds".into()); }
                 #[cfg(target_pointer_width = "32")]
                 a.mov_rm32(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
                 #[cfg(target_pointer_width = "64")]
                 a.mov_rm64(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
                 a.mov_rm64(Gpr::Rax, Gpr::R11, (idx * 8) as i32);
                 a.push(Gpr::Rax);
+                stack_height += 1;
             }
             0x24 => {
                 // global.set
                 let idx = r.read_u32_leb()?;
+                if idx as usize >= module.globals.len() { return Err("global index out of bounds".into()); }
                 a.pop(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
                 #[cfg(target_pointer_width = "32")]
                 a.mov_rm32(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
                 #[cfg(target_pointer_width = "64")]
@@ -599,7 +766,8 @@ pub fn compile_function(
             }
             0x28 | 0x2A => {
                 // i32.load / f32.load
-                let _align = r.read_u32_leb()?;
+                let align = r.read_u32_leb()?;
+                if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
                 let offset = r.read_u32_leb()?;
                 a.pop(Gpr::R11);
                 let disp = emit_mem_check(&mut a, offset, 4, &mut need_oob_stub);
@@ -608,7 +776,8 @@ pub fn compile_function(
             }
             0x29 | 0x2B => {
                 // i64.load / f64.load
-                let _align = r.read_u32_leb()?;
+                let align = r.read_u32_leb()?;
+                if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
                 let offset = r.read_u32_leb()?;
                 a.pop(Gpr::R11);
                 let disp = emit_mem_check(&mut a, offset, 8, &mut need_oob_stub);
@@ -617,7 +786,8 @@ pub fn compile_function(
             }
             0x2C..=0x35 => {
                 // Sub-word loads: load8_s/u, load16_s/u, load32_s/u
-                let _align = r.read_u32_leb()?;
+                let align = r.read_u32_leb()?;
+                if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
                 let offset = r.read_u32_leb()?;
                 let size = match op {
                     0x2C | 0x2D | 0x30 | 0x31 => 1,
@@ -643,25 +813,30 @@ pub fn compile_function(
             }
             0x36 | 0x38 => {
                 // i32.store / f32.store
-                let _align = r.read_u32_leb()?;
+                let align = r.read_u32_leb()?;
+                if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
                 let offset = r.read_u32_leb()?;
                 a.pop(Gpr::Rax);
                 a.pop(Gpr::R11);
+                stack_height = stack_height.saturating_sub(2);
                 let disp = emit_mem_check(&mut a, offset, 4, &mut need_oob_stub);
                 a.mov_mr32_idx(Gpr::R14, Gpr::R11, disp, Gpr::Rax);
             }
             0x37 | 0x39 => {
                 // i64.store / f64.store
-                let _align = r.read_u32_leb()?;
+                let align = r.read_u32_leb()?;
+                if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
                 let offset = r.read_u32_leb()?;
                 a.pop(Gpr::Rax);
                 a.pop(Gpr::R11);
+                stack_height = stack_height.saturating_sub(2);
                 let disp = emit_mem_check(&mut a, offset, 8, &mut need_oob_stub);
                 a.mov_mr64_idx(Gpr::R14, Gpr::R11, disp, Gpr::Rax);
             }
             0x3A..=0x3E => {
                 // Sub-word stores: store8 / store16 / store32
-                let _align = r.read_u32_leb()?;
+                let align = r.read_u32_leb()?;
+                if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
                 let offset = r.read_u32_leb()?;
                 let size = match op {
                     0x3A | 0x3C => 1,
@@ -670,6 +845,7 @@ pub fn compile_function(
                 };
                 a.pop(Gpr::Rax);
                 a.pop(Gpr::R11);
+                stack_height = stack_height.saturating_sub(2);
                 let disp = emit_mem_check(&mut a, offset, size, &mut need_oob_stub);
                 match op {
                     0x3A | 0x3C => a.mov_mr8_idx(Gpr::R14, Gpr::R11, disp, Gpr::Rax),
@@ -680,23 +856,27 @@ pub fn compile_function(
             }
             0x3F => {
                 // memory.size -> r15 >> 16
-                let _mem_idx = r.read_u32_leb()?;
+                let mem_idx = r.read_u32_leb()?;
+                if mem_idx != 0 { return Err("multi-memory not supported".into()); }
                 a.mov_rr32(Gpr::Rax, Gpr::R15);
                 a.mov_ri32(Gpr::Rcx, 16);
                 a.shr_cl32(Gpr::Rax);
                 a.push(Gpr::Rax);
+                stack_height += 1;
             }
             0x41 => {
                 // i32.const
                 let v = r.read_i32_leb()?;
                 a.mov_ri32(Gpr::Rax, v);
                 a.push(Gpr::Rax);
+                stack_height += 1;
             }
             0x42 => {
                 // i64.const
                 let v = r.read_i64_leb()?;
                 a.mov_ri64(Gpr::Rax, v as u64);
                 a.push(Gpr::Rax);
+                stack_height += 1;
             }
             0x45 => {
                 // i32.eqz
@@ -725,6 +905,7 @@ pub fn compile_function(
                 a.cmp_rr32(Gpr::Rax, Gpr::Rcx);
                 a.setcc(cond, Gpr::Rax);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x6A => {
                 // i32.add
@@ -732,6 +913,7 @@ pub fn compile_function(
                 a.pop(Gpr::Rax);
                 a.add_rr32(Gpr::Rax, Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x6B => {
                 // i32.sub
@@ -739,6 +921,7 @@ pub fn compile_function(
                 a.pop(Gpr::Rax);
                 a.sub_rr32(Gpr::Rax, Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x6C => {
                 // i32.mul
@@ -746,6 +929,7 @@ pub fn compile_function(
                 a.pop(Gpr::Rax);
                 a.imul_rr32(Gpr::Rax, Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x6D => {
                 // i32.div_s
@@ -754,6 +938,7 @@ pub fn compile_function(
                 a.cdq();
                 a.idiv32(Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x6E => {
                 // i32.div_u
@@ -762,6 +947,7 @@ pub fn compile_function(
                 a.xor_rr32(Gpr::Rdx, Gpr::Rdx);
                 a.div32(Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x71 => {
                 // i32.and
@@ -769,6 +955,7 @@ pub fn compile_function(
                 a.pop(Gpr::Rax);
                 a.and_rr32(Gpr::Rax, Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x72 => {
                 // i32.or
@@ -776,6 +963,7 @@ pub fn compile_function(
                 a.pop(Gpr::Rax);
                 a.or_rr32(Gpr::Rax, Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x73 => {
                 // i32.xor
@@ -783,6 +971,7 @@ pub fn compile_function(
                 a.pop(Gpr::Rax);
                 a.xor_rr32(Gpr::Rax, Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x74 => {
                 // i32.shl
@@ -790,6 +979,7 @@ pub fn compile_function(
                 a.pop(Gpr::Rax);
                 a.shl_cl32(Gpr::Rax);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x75 => {
                 // i32.shr_s
@@ -797,6 +987,7 @@ pub fn compile_function(
                 a.pop(Gpr::Rax);
                 a.sar_cl32(Gpr::Rax);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x76 => {
                 // i32.shr_u
@@ -804,6 +995,7 @@ pub fn compile_function(
                 a.pop(Gpr::Rax);
                 a.shr_cl32(Gpr::Rax);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x7C => {
                 // i64.add
@@ -811,6 +1003,7 @@ pub fn compile_function(
                 a.pop(Gpr::Rax);
                 a.add_rr64(Gpr::Rax, Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x7D => {
                 // i64.sub
@@ -818,6 +1011,7 @@ pub fn compile_function(
                 a.pop(Gpr::Rax);
                 a.sub_rr64(Gpr::Rax, Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x7E => {
                 // i64.mul
@@ -825,18 +1019,21 @@ pub fn compile_function(
                 a.pop(Gpr::Rax);
                 a.imul_rr64(Gpr::Rax, Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x43 => {
                 // f32.const
                 let bits = u32::from_le_bytes(r.read_bytes(4)?.try_into().unwrap());
                 a.mov_ri32(Gpr::Rax, bits as i32);
                 a.push(Gpr::Rax);
+                stack_height += 1;
             }
             0x44 => {
                 // f64.const
                 let bits = u64::from_le_bytes(r.read_bytes(8)?.try_into().unwrap());
                 a.mov_ri64(Gpr::Rax, bits);
                 a.push(Gpr::Rax);
+                stack_height += 1;
             }
             0x50 => {
                 // i64.eqz
@@ -866,6 +1063,7 @@ pub fn compile_function(
                 a.cmp_rr64(Gpr::Rax, Gpr::Rcx);
                 a.setcc(cond, Gpr::Rax);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x5B..=0x60 => {
                 // f32 comparisons (eq, ne, lt, gt, le, ge)
@@ -901,6 +1099,7 @@ pub fn compile_function(
                 }
                 a.bind_label(done);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x61..=0x66 => {
                 // f64 comparisons (eq, ne, lt, gt, le, ge)
@@ -931,6 +1130,7 @@ pub fn compile_function(
                     _ => unreachable!(),
                 }
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x67 => {
                 // i32.clz (bsr + xor 31; 32 if 0)
@@ -984,6 +1184,7 @@ pub fn compile_function(
                 a.idiv32(Gpr::Rcx);
                 a.bind_label(done_l);
                 a.push(Gpr::Rdx);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x70 => {
                 // i32.rem_u
@@ -992,6 +1193,7 @@ pub fn compile_function(
                 a.xor_rr32(Gpr::Rdx, Gpr::Rdx);
                 a.div32(Gpr::Rcx);
                 a.push(Gpr::Rdx);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x77 => {
                 // i32.rotl
@@ -999,6 +1201,7 @@ pub fn compile_function(
                 a.pop(Gpr::Rax);
                 a.rol_cl32(Gpr::Rax);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x78 => {
                 // i32.rotr
@@ -1006,6 +1209,7 @@ pub fn compile_function(
                 a.pop(Gpr::Rax);
                 a.ror_cl32(Gpr::Rax);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x79 => {
                 // i64.clz
@@ -1053,6 +1257,7 @@ pub fn compile_function(
                 a.cqo();
                 a.idiv64(Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x80 => {
                 // i64.div_u
@@ -1061,6 +1266,7 @@ pub fn compile_function(
                 a.xor_rr32(Gpr::Rdx, Gpr::Rdx);
                 a.div64(Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x81 => {
                 // i64.rem_s (Wasm spec: INT64_MIN % -1 == 0, must not trap)
@@ -1078,6 +1284,7 @@ pub fn compile_function(
                 a.idiv64(Gpr::Rcx);
                 a.bind_label(done_l);
                 a.push(Gpr::Rdx);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x82 => {
                 // i64.rem_u
@@ -1086,15 +1293,16 @@ pub fn compile_function(
                 a.xor_rr32(Gpr::Rdx, Gpr::Rdx);
                 a.div64(Gpr::Rcx);
                 a.push(Gpr::Rdx);
+                stack_height = stack_height.saturating_sub(1);
             }
-            0x83 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.and_rr64(Gpr::Rax, Gpr::Rcx); a.push(Gpr::Rax); }
-            0x84 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.or_rr64(Gpr::Rax, Gpr::Rcx); a.push(Gpr::Rax); }
-            0x85 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.xor_rr64(Gpr::Rax, Gpr::Rcx); a.push(Gpr::Rax); }
-            0x86 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.shl_cl64(Gpr::Rax); a.push(Gpr::Rax); }
-            0x87 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.sar_cl64(Gpr::Rax); a.push(Gpr::Rax); }
-            0x88 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.shr_cl64(Gpr::Rax); a.push(Gpr::Rax); }
-            0x89 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.rol_cl64(Gpr::Rax); a.push(Gpr::Rax); }
-            0x8A => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.ror_cl64(Gpr::Rax); a.push(Gpr::Rax); }
+            0x83 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.and_rr64(Gpr::Rax, Gpr::Rcx); a.push(Gpr::Rax); stack_height = stack_height.saturating_sub(1); }
+            0x84 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.or_rr64(Gpr::Rax, Gpr::Rcx); a.push(Gpr::Rax); stack_height = stack_height.saturating_sub(1); }
+            0x85 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.xor_rr64(Gpr::Rax, Gpr::Rcx); a.push(Gpr::Rax); stack_height = stack_height.saturating_sub(1); }
+            0x86 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.shl_cl64(Gpr::Rax); a.push(Gpr::Rax); stack_height = stack_height.saturating_sub(1); }
+            0x87 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.sar_cl64(Gpr::Rax); a.push(Gpr::Rax); stack_height = stack_height.saturating_sub(1); }
+            0x88 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.shr_cl64(Gpr::Rax); a.push(Gpr::Rax); stack_height = stack_height.saturating_sub(1); }
+            0x89 => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.rol_cl64(Gpr::Rax); a.push(Gpr::Rax); stack_height = stack_height.saturating_sub(1); }
+            0x8A => { a.pop(Gpr::Rcx); a.pop(Gpr::Rax); a.ror_cl64(Gpr::Rax); a.push(Gpr::Rax); stack_height = stack_height.saturating_sub(1); }
             0x8B => {
                 // f32.abs
                 a.pop(Gpr::Rax);
@@ -1133,6 +1341,7 @@ pub fn compile_function(
                 a.sse_ss_rr(sse_op, Xmm::Xmm0, Xmm::Xmm1);
                 a.movd_gpr_xmm(Gpr::Rax, Xmm::Xmm0);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x96 | 0x97 => {
                 // f32.min / f32.max (exact Wasm NaN and -0.0/+0.0 semantics)
@@ -1144,6 +1353,7 @@ pub fn compile_function(
                 a.call_external(helper);
                 a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x98 => {
                 // f32.copysign
@@ -1155,6 +1365,7 @@ pub fn compile_function(
                 a.and_rr32(Gpr::Rcx, Gpr::Rdx);
                 a.or_rr32(Gpr::Rax, Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0x99 => {
                 // f64.abs
@@ -1194,6 +1405,7 @@ pub fn compile_function(
                 a.sse_sd_rr(sse_op, Xmm::Xmm0, Xmm::Xmm1);
                 a.movq_gpr_xmm(Gpr::Rax, Xmm::Xmm0);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0xA4 | 0xA5 => {
                 // f64.min / f64.max (exact Wasm NaN and -0.0/+0.0 semantics)
@@ -1205,6 +1417,7 @@ pub fn compile_function(
                 a.call_external(helper);
                 a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0xA6 => {
                 // f64.copysign
@@ -1216,6 +1429,7 @@ pub fn compile_function(
                 a.and_rr64(Gpr::Rcx, Gpr::Rdx);
                 a.or_rr64(Gpr::Rax, Gpr::Rcx);
                 a.push(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
             }
             0xA7 => {
                 // i32.wrap_i64
@@ -1328,29 +1542,27 @@ pub fn compile_function(
                 match simd_op {
                     0 => {
                         // v128.load
-                        let _align = r.read_u32_leb()?;
+                        let align = r.read_u32_leb()?;
+                        if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
                         let offset = r.read_u32_leb()?;
                         a.pop(Gpr::R11);
-                        a.mov_rr32(Gpr::R11, Gpr::R11);
-                        a.cmp_rr32(Gpr::R11, Gpr::R15);
-                        a.jcc(Cond::Ae, trap_oob);
-                        need_oob_stub = true;
+                        stack_height = stack_height.saturating_sub(1);
+                        let disp = emit_mem_check(&mut a, offset, 16, &mut need_oob_stub);
                         let dst = xmm_reg(xmm_depth);
-                        a.movdqu_load_idx(dst, Gpr::R14, Gpr::R11, offset as i32);
+                        a.movdqu_load_idx(dst, Gpr::R14, Gpr::R11, disp);
                         xmm_depth += 1;
                     }
                     11 => {
                         // v128.store
-                        let _align = r.read_u32_leb()?;
+                        let align = r.read_u32_leb()?;
+                        if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
                         let offset = r.read_u32_leb()?;
                         xmm_depth = xmm_depth.saturating_sub(1);
                         let src = xmm_reg(xmm_depth);
                         a.pop(Gpr::R11);
-                        a.mov_rr32(Gpr::R11, Gpr::R11);
-                        a.cmp_rr32(Gpr::R11, Gpr::R15);
-                        a.jcc(Cond::Ae, trap_oob);
-                        need_oob_stub = true;
-                        a.movdqu_store_idx(Gpr::R14, Gpr::R11, offset as i32, src);
+                        stack_height = stack_height.saturating_sub(1);
+                        let disp = emit_mem_check(&mut a, offset, 16, &mut need_oob_stub);
+                        a.movdqu_store_idx(Gpr::R14, Gpr::R11, disp, src);
                     }
                     12 => {
                         // v128.const (16 immediate bytes)
@@ -1368,11 +1580,15 @@ pub fn compile_function(
                     }
                     27 => {
                         // i32x4.extract_lane
-                        let _lane = r.read_u8()?;
+                        let lane = r.read_u8()?;
+                        if lane != 0 {
+                            return Err("i32x4.extract_lane lane != 0 not supported".into());
+                        }
                         xmm_depth = xmm_depth.saturating_sub(1);
                         let src = xmm_reg(xmm_depth);
                         a.movd_gpr_xmm(Gpr::Rax, src);
                         a.push(Gpr::Rax);
+                        stack_height += 1;
                     }
                     174 => {
                         // i32x4.add
@@ -1636,6 +1852,7 @@ mod tests {
         assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &[0x00, 0x20, 0x00, 0x69, 0x0B], 0xF0F0_5555u32 as i64, 0).unwrap() as i32, 16);
         assert_eq!(run_single_fn(&[ValType::I32, ValType::I32], &[ValType::I32], &[0x00, 0x20, 0x00, 0x20, 0x01, 0x77, 0x0B], 0x8000_0001u32 as i64, 1).unwrap() as i32, 3);
         assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &[0x00, 0x20, 0x00, 0xC0, 0x0B], 0x80, 0).unwrap() as i32, -128);
+
         assert_eq!(run_single_fn(&[ValType::I64, ValType::I64], &[ValType::I64], &[0x00, 0x20, 0x00, 0x20, 0x01, 0x81, 0x0B], -100, 7).unwrap(), -2);
         assert_eq!(run_single_fn(&[ValType::I64, ValType::I64], &[ValType::I32], &[0x00, 0x20, 0x00, 0x20, 0x01, 0x55, 0x0B], -1, -5).unwrap() as i32, 1);
 

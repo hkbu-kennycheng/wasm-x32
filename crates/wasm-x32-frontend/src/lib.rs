@@ -519,9 +519,12 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         0x42 => sr.read_i64_leb()?,
                         0x43 => u32::from_le_bytes(sr.read_bytes(4)?.try_into().unwrap()) as i64,
                         0x44 => i64::from_le_bytes(sr.read_bytes(8)?.try_into().unwrap()),
-                        _ => 0,
+                        other => return Err(DecodeError::InvalidTypeTag(other)),
                     };
-                    let _end = sr.read_u8()?;
+                    let end_op = sr.read_u8()?;
+                    if end_op != 0x0B {
+                        return Err(DecodeError::InvalidTypeTag(end_op));
+                    }
                     info.globals.push(GlobalDecl {
                         val_type,
                         mutable,
@@ -586,9 +589,12 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         let offset = if op == 0x41 {
                             sr.read_i64_leb()? as u32
                         } else {
-                            0
+                            return Err(DecodeError::InvalidTypeTag(op));
                         };
-                        let _end = sr.read_u8()?;
+                        let end_op = sr.read_u8()?;
+                        if end_op != 0x0B {
+                            return Err(DecodeError::InvalidTypeTag(end_op));
+                        }
                         let dlen = sr.read_u32_leb()? as usize;
                         let doff = sec_start + sr.pos;
                         let _ = sr.read_bytes(dlen)?;
@@ -601,6 +607,8 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                     } else if mode == 1 {
                         let dlen = sr.read_u32_leb()? as usize;
                         let _ = sr.read_bytes(dlen)?;
+                    } else {
+                        return Err(DecodeError::InvalidLimitsFlag(mode as u8));
                     }
                 }
             }

@@ -27,6 +27,9 @@ struct SpecInstance {
 impl SpecInstance {
     fn from_wasm(wasm: Vec<u8>) -> Result<Self, String> {
         let module = parse_module(&wasm).map_err(|e| format!("parse_module: {}", e))?;
+        if !module.imports.is_empty() || module.start_func.is_some() || module.memories.len() > 1 {
+            return Err("unsupported module imports/start/multi-memory".into());
+        }
         let mut exports = HashMap::new();
         for exp in &module.exports {
             if let ExportKind::Func(idx) = exp.kind {
@@ -43,12 +46,11 @@ impl SpecInstance {
                 let start = seg.offset as usize;
                 let len = seg.data_len as usize;
                 let src = seg.data_offset as usize;
-                if start.saturating_add(len) <= mem.len()
-                    && src.saturating_add(len) <= wasm.len()
-                {
-                    mem.as_mut_slice()[start..start + len]
-                        .copy_from_slice(&wasm[src..src + len]);
+                if start.saturating_add(len) > mem.len() || src.saturating_add(len) > wasm.len() {
+                    return Err("active data segment out of bounds".into());
                 }
+                mem.as_mut_slice()[start..start + len]
+                    .copy_from_slice(&wasm[src..src + len]);
             }
         }
         let mut globals: Vec<i64> = module.globals.iter().map(|g| g.init_i64).collect();
@@ -429,6 +431,7 @@ fn main() {
     if !strict_failures.is_empty() {
         for f in &strict_failures {
             eprintln!("{}", f);
+            println!("::error title=wasm-x32-spec::{}", f);
         }
         std::process::exit(1);
     }
