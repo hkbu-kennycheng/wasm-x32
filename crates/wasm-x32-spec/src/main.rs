@@ -634,7 +634,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         stats.skipped += 1;
                     }
                     InvokeOutcome::Trap(_) => stats.passed += 1,
-                    InvokeOutcome::OkV128(_) => {
+                    InvokeOutcome::OkV128(_) | InvokeOutcome::OkMulti(_) => {
                         let (line, _) = span.linecol_in(&src);
                         stats.failed += 1;
                         if stats.failures.len() < 10 {
