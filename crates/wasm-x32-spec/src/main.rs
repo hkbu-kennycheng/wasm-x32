@@ -333,6 +333,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut testsuite_dir = PathBuf::from("third_party/testsuite");
     let mut strict_files: HashSet<String> = HashSet::new();
+    let mut strict_all = false;
     let mut min_passed: usize = 0;
     let mut report_path: Option<PathBuf> = None;
 
@@ -348,6 +349,9 @@ fn main() {
                 for name in args[i].split(',').filter(|s| !s.is_empty()) {
                     strict_files.insert(name.to_string());
                 }
+            }
+            "--strict-all" => {
+                strict_all = true;
             }
             "--min-passed" => {
                 i += 1;
@@ -398,7 +402,9 @@ fn main() {
             println!("{}", line);
             report_lines.push(line);
         }
-        if strict_files.contains(&fname) && (st.failed > 0 || st.passed == 0) {
+        if (strict_files.contains(&fname) && (st.failed > 0 || st.passed == 0))
+            || (strict_all && st.failed > 0)
+        {
             strict_failures.push(format!(
                 "STRICT FAIL {}: passed={} failed={} details={:?}",
                 fname, st.passed, st.failed, st.failures

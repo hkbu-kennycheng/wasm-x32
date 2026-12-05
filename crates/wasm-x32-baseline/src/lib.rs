@@ -59,6 +59,90 @@ extern "C" fn wasm_x32_bench_end_trampoline() {
     });
 }
 
+extern "C" fn wasm_f32_min(a_bits: u32, b_bits: u32) -> u32 {
+    let a = f32::from_bits(a_bits);
+    let b = f32::from_bits(b_bits);
+    if a.is_nan() || b.is_nan() {
+        return 0x7FC0_0000;
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_negative() || b.is_sign_negative() {
+            (-0.0f32).to_bits()
+        } else {
+            0.0f32.to_bits()
+        };
+    }
+    if a < b { a_bits } else { b_bits }
+}
+
+extern "C" fn wasm_f32_max(a_bits: u32, b_bits: u32) -> u32 {
+    let a = f32::from_bits(a_bits);
+    let b = f32::from_bits(b_bits);
+    if a.is_nan() || b.is_nan() {
+        return 0x7FC0_0000;
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_positive() || b.is_sign_positive() {
+            0.0f32.to_bits()
+        } else {
+            (-0.0f32).to_bits()
+        };
+    }
+    if a > b { a_bits } else { b_bits }
+}
+
+extern "C" fn wasm_f64_min(a_bits: u64, b_bits: u64) -> u64 {
+    let a = f64::from_bits(a_bits);
+    let b = f64::from_bits(b_bits);
+    if a.is_nan() || b.is_nan() {
+        return 0x7FF8_0000_0000_0000;
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_negative() || b.is_sign_negative() {
+            (-0.0f64).to_bits()
+        } else {
+            0.0f64.to_bits()
+        };
+    }
+    if a < b { a_bits } else { b_bits }
+}
+
+extern "C" fn wasm_f64_max(a_bits: u64, b_bits: u64) -> u64 {
+    let a = f64::from_bits(a_bits);
+    let b = f64::from_bits(b_bits);
+    if a.is_nan() || b.is_nan() {
+        return 0x7FF8_0000_0000_0000;
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_positive() || b.is_sign_positive() {
+            0.0f64.to_bits()
+        } else {
+            (-0.0f64).to_bits()
+        };
+    }
+    if a > b { a_bits } else { b_bits }
+}
+
+extern "C" fn wasm_check_i32_trunc_f32_s(bits: u32) -> u32 {
+    let f = f32::from_bits(bits);
+    (!f.is_nan() && f >= -2147483648.0f32 && f < 2147483648.0f32) as u32
+}
+
+extern "C" fn wasm_check_i32_trunc_f64_s(bits: u64) -> u32 {
+    let f = f64::from_bits(bits);
+    (!f.is_nan() && f > -2147483649.0f64 && f < 2147483648.0f64) as u32
+}
+
+extern "C" fn wasm_check_i64_trunc_f32_s(bits: u32) -> u32 {
+    let f = f32::from_bits(bits);
+    (!f.is_nan() && f >= -9223372036854775808.0f32 && f < 9223372036854775808.0f32) as u32
+}
+
+extern "C" fn wasm_check_i64_trunc_f64_s(bits: u64) -> u32 {
+    let f = f64::from_bits(bits);
+    (!f.is_nan() && f >= -9223372036854775808.0f64 && f < 9223372036854775808.0f64) as u32
+}
+
 pub struct CompiledFunction {
     pub code: ExecutableCode,
     pub machine_code_len: usize,
@@ -266,6 +350,25 @@ pub fn compile_function(
     }];
     let trap_oob = a.create_label();
     let mut need_oob_stub = false;
+    let trap_overflow = a.create_label();
+    let mut need_overflow_stub = false;
+    // Helper: 64-bit exact bounds check for [r11 (zero-extended) + offset .. + size] <= r15.
+    // Returns effective disp32 (0 if offset > i32::MAX, having added offset into r11).
+    let emit_mem_check = |a: &mut Assembler, offset: u32, size: u64, need_oob: &mut bool| -> i32 {
+        a.mov_rr32(Gpr::R11, Gpr::R11);
+        a.mov_ri64(Gpr::Rdx, (offset as u64) + size);
+        a.add_rr64(Gpr::Rdx, Gpr::R11);
+        a.cmp_rr64(Gpr::Rdx, Gpr::R15);
+        a.jcc(Cond::A, trap_oob);
+        *need_oob = true;
+        if offset <= i32::MAX as u32 {
+            offset as i32
+        } else {
+            a.mov_ri64(Gpr::Rdx, offset as u64);
+            a.add_rr64(Gpr::R11, Gpr::Rdx);
+            0
+        }
+    };
     // Track XMM virtual stack for v128 ops (xmm0..xmm14)
     let mut xmm_depth: u8 = 0;
 
@@ -494,99 +597,58 @@ pub fn compile_function(
                 a.mov_rm64(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
                 a.mov_mr64(Gpr::R11, (idx * 8) as i32, Gpr::Rax);
             }
-            0x28 => {
-                // i32.load
+            0x28 | 0x2A => {
+                // i32.load / f32.load
                 let _align = r.read_u32_leb()?;
                 let offset = r.read_u32_leb()?;
                 a.pop(Gpr::R11);
-                a.mov_rr32(Gpr::R11, Gpr::R11); // zero-extend guest idx32 -> u64!
-                if (offset as u64) + 4 <= 65_536 {
-                    // Fast path: micro-guard covers [0..65536] past mem0_len
-                    a.cmp_rr32(Gpr::R11, Gpr::R15);
-                    a.jcc(Cond::Ae, trap_oob);
-                    need_oob_stub = true;
-                    a.mov_rm32_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32);
-                } else {
-                    a.mov_ri64(Gpr::Rdx, (offset as u64) + 4);
-                    a.add_rr64(Gpr::Rdx, Gpr::R11);
-                    a.cmp_rr64(Gpr::Rdx, Gpr::R15);
-                    a.jcc(Cond::A, trap_oob);
-                    need_oob_stub = true;
-                    a.mov_rm32_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32);
-                }
+                let disp = emit_mem_check(&mut a, offset, 4, &mut need_oob_stub);
+                a.mov_rm32_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp);
                 a.push(Gpr::Rax);
             }
-            0x29 => {
-                // i64.load
+            0x29 | 0x2B => {
+                // i64.load / f64.load
                 let _align = r.read_u32_leb()?;
                 let offset = r.read_u32_leb()?;
                 a.pop(Gpr::R11);
-                a.mov_rr32(Gpr::R11, Gpr::R11);
-                a.cmp_rr32(Gpr::R11, Gpr::R15);
-                a.jcc(Cond::Ae, trap_oob);
-                need_oob_stub = true;
-                a.mov_rm64_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32);
-                a.push(Gpr::Rax);
-            }
-            0x36 => {
-                // i32.store
-                let _align = r.read_u32_leb()?;
-                let offset = r.read_u32_leb()?;
-                a.pop(Gpr::Rax); // value
-                a.pop(Gpr::R11); // addr
-                a.mov_rr32(Gpr::R11, Gpr::R11);
-                a.cmp_rr32(Gpr::R11, Gpr::R15);
-                a.jcc(Cond::Ae, trap_oob);
-                need_oob_stub = true;
-                a.mov_mr32_idx(Gpr::R14, Gpr::R11, offset as i32, Gpr::Rax);
-            }
-            0x2A => {
-                // f32.load (same 32-bit bit pattern load as i32.load)
-                let _align = r.read_u32_leb()?;
-                let offset = r.read_u32_leb()?;
-                a.pop(Gpr::R11);
-                a.mov_rr32(Gpr::R11, Gpr::R11);
-                a.cmp_rr32(Gpr::R11, Gpr::R15);
-                a.jcc(Cond::Ae, trap_oob);
-                need_oob_stub = true;
-                a.mov_rm32_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32);
-                a.push(Gpr::Rax);
-            }
-            0x2B => {
-                // f64.load
-                let _align = r.read_u32_leb()?;
-                let offset = r.read_u32_leb()?;
-                a.pop(Gpr::R11);
-                a.mov_rr32(Gpr::R11, Gpr::R11);
-                a.cmp_rr32(Gpr::R11, Gpr::R15);
-                a.jcc(Cond::Ae, trap_oob);
-                need_oob_stub = true;
-                a.mov_rm64_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32);
+                let disp = emit_mem_check(&mut a, offset, 8, &mut need_oob_stub);
+                a.mov_rm64_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp);
                 a.push(Gpr::Rax);
             }
             0x2C..=0x35 => {
                 // Sub-word loads: load8_s/u, load16_s/u, load32_s/u
                 let _align = r.read_u32_leb()?;
                 let offset = r.read_u32_leb()?;
+                let size = match op {
+                    0x2C | 0x2D | 0x30 | 0x31 => 1,
+                    0x2E | 0x2F | 0x32 | 0x33 => 2,
+                    _ => 4,
+                };
                 a.pop(Gpr::R11);
-                a.mov_rr32(Gpr::R11, Gpr::R11);
-                a.cmp_rr32(Gpr::R11, Gpr::R15);
-                a.jcc(Cond::Ae, trap_oob);
-                need_oob_stub = true;
+                let disp = emit_mem_check(&mut a, offset, size, &mut need_oob_stub);
                 match op {
-                    0x2C => a.movsx32_rm8_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32),
-                    0x2D => a.movzx_rm8_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32, false),
-                    0x2E => a.movsx32_rm16_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32),
-                    0x2F => a.movzx_rm16_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32, false),
-                    0x30 => a.movzx_rm8_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32, true),
-                    0x31 => a.movzx_rm8_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32, false),
-                    0x32 => a.movzx_rm16_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32, true),
-                    0x33 => a.movzx_rm16_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32, false),
-                    0x34 => a.movsxd_rm32_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32),
-                    0x35 => a.mov_rm32_idx(Gpr::Rax, Gpr::R14, Gpr::R11, offset as i32),
+                    0x2C => a.movsx32_rm8_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp),
+                    0x2D => a.movzx_rm8_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp, false),
+                    0x2E => a.movsx32_rm16_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp),
+                    0x2F => a.movzx_rm16_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp, false),
+                    0x30 => a.movzx_rm8_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp, true),
+                    0x31 => a.movzx_rm8_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp, false),
+                    0x32 => a.movzx_rm16_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp, true),
+                    0x33 => a.movzx_rm16_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp, false),
+                    0x34 => a.movsxd_rm32_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp),
+                    0x35 => a.mov_rm32_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp),
                     _ => unreachable!(),
                 }
                 a.push(Gpr::Rax);
+            }
+            0x36 | 0x38 => {
+                // i32.store / f32.store
+                let _align = r.read_u32_leb()?;
+                let offset = r.read_u32_leb()?;
+                a.pop(Gpr::Rax);
+                a.pop(Gpr::R11);
+                let disp = emit_mem_check(&mut a, offset, 4, &mut need_oob_stub);
+                a.mov_mr32_idx(Gpr::R14, Gpr::R11, disp, Gpr::Rax);
             }
             0x37 | 0x39 => {
                 // i64.store / f64.store
@@ -594,38 +656,25 @@ pub fn compile_function(
                 let offset = r.read_u32_leb()?;
                 a.pop(Gpr::Rax);
                 a.pop(Gpr::R11);
-                a.mov_rr32(Gpr::R11, Gpr::R11);
-                a.cmp_rr32(Gpr::R11, Gpr::R15);
-                a.jcc(Cond::Ae, trap_oob);
-                need_oob_stub = true;
-                a.mov_mr64_idx(Gpr::R14, Gpr::R11, offset as i32, Gpr::Rax);
-            }
-            0x38 => {
-                // f32.store
-                let _align = r.read_u32_leb()?;
-                let offset = r.read_u32_leb()?;
-                a.pop(Gpr::Rax);
-                a.pop(Gpr::R11);
-                a.mov_rr32(Gpr::R11, Gpr::R11);
-                a.cmp_rr32(Gpr::R11, Gpr::R15);
-                a.jcc(Cond::Ae, trap_oob);
-                need_oob_stub = true;
-                a.mov_mr32_idx(Gpr::R14, Gpr::R11, offset as i32, Gpr::Rax);
+                let disp = emit_mem_check(&mut a, offset, 8, &mut need_oob_stub);
+                a.mov_mr64_idx(Gpr::R14, Gpr::R11, disp, Gpr::Rax);
             }
             0x3A..=0x3E => {
                 // Sub-word stores: store8 / store16 / store32
                 let _align = r.read_u32_leb()?;
                 let offset = r.read_u32_leb()?;
+                let size = match op {
+                    0x3A | 0x3C => 1,
+                    0x3B | 0x3D => 2,
+                    _ => 4,
+                };
                 a.pop(Gpr::Rax);
                 a.pop(Gpr::R11);
-                a.mov_rr32(Gpr::R11, Gpr::R11);
-                a.cmp_rr32(Gpr::R11, Gpr::R15);
-                a.jcc(Cond::Ae, trap_oob);
-                need_oob_stub = true;
+                let disp = emit_mem_check(&mut a, offset, size, &mut need_oob_stub);
                 match op {
-                    0x3A | 0x3C => a.mov_mr8_idx(Gpr::R14, Gpr::R11, offset as i32, Gpr::Rax),
-                    0x3B | 0x3D => a.mov_mr16_idx(Gpr::R14, Gpr::R11, offset as i32, Gpr::Rax),
-                    0x3E => a.mov_mr32_idx(Gpr::R14, Gpr::R11, offset as i32, Gpr::Rax),
+                    0x3A | 0x3C => a.mov_mr8_idx(Gpr::R14, Gpr::R11, disp, Gpr::Rax),
+                    0x3B | 0x3D => a.mov_mr16_idx(Gpr::R14, Gpr::R11, disp, Gpr::Rax),
+                    0x3E => a.mov_mr32_idx(Gpr::R14, Gpr::R11, disp, Gpr::Rax),
                     _ => unreachable!(),
                 }
             }
@@ -1068,15 +1117,13 @@ pub fn compile_function(
                 a.movd_gpr_xmm(Gpr::Rax, Xmm::Xmm0);
                 a.push(Gpr::Rax);
             }
-            0x92..=0x97 => {
-                // f32 add/sub/mul/div/min/max
+            0x92..=0x95 => {
+                // f32 add/sub/mul/div
                 let sse_op = match op {
                     0x92 => 0x58,
                     0x93 => 0x5C,
                     0x94 => 0x59,
                     0x95 => 0x5E,
-                    0x96 => 0x5D,
-                    0x97 => 0x5F,
                     _ => unreachable!(),
                 };
                 a.pop(Gpr::Rcx);
@@ -1085,6 +1132,28 @@ pub fn compile_function(
                 a.movd_xmm_gpr(Xmm::Xmm1, Gpr::Rcx);
                 a.sse_ss_rr(sse_op, Xmm::Xmm0, Xmm::Xmm1);
                 a.movd_gpr_xmm(Gpr::Rax, Xmm::Xmm0);
+                a.push(Gpr::Rax);
+            }
+            0x96 | 0x97 => {
+                // f32.min / f32.max (exact Wasm NaN and -0.0/+0.0 semantics)
+                a.pop(Gpr::Rsi);
+                a.pop(Gpr::Rdi);
+                let helper = if op == 0x96 { wasm_f32_min as *const () as usize } else { wasm_f32_max as *const () as usize };
+                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0); // and rsp, -16
+                a.call_external(helper);
+                a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                a.push(Gpr::Rax);
+            }
+            0x98 => {
+                // f32.copysign
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                a.mov_ri32(Gpr::Rdx, 0x7FFF_FFFFu32 as i32);
+                a.and_rr32(Gpr::Rax, Gpr::Rdx);
+                a.mov_ri32(Gpr::Rdx, 0x8000_0000u32 as i32);
+                a.and_rr32(Gpr::Rcx, Gpr::Rdx);
+                a.or_rr32(Gpr::Rax, Gpr::Rcx);
                 a.push(Gpr::Rax);
             }
             0x99 => {
@@ -1109,15 +1178,13 @@ pub fn compile_function(
                 a.movq_gpr_xmm(Gpr::Rax, Xmm::Xmm0);
                 a.push(Gpr::Rax);
             }
-            0xA0..=0xA5 => {
-                // f64 add/sub/mul/div/min/max
+            0xA0..=0xA3 => {
+                // f64 add/sub/mul/div
                 let sse_op = match op {
                     0xA0 => 0x58,
                     0xA1 => 0x5C,
                     0xA2 => 0x59,
                     0xA3 => 0x5E,
-                    0xA4 => 0x5D,
-                    0xA5 => 0x5F,
                     _ => unreachable!(),
                 };
                 a.pop(Gpr::Rcx);
@@ -1128,14 +1195,64 @@ pub fn compile_function(
                 a.movq_gpr_xmm(Gpr::Rax, Xmm::Xmm0);
                 a.push(Gpr::Rax);
             }
+            0xA4 | 0xA5 => {
+                // f64.min / f64.max (exact Wasm NaN and -0.0/+0.0 semantics)
+                a.pop(Gpr::Rsi);
+                a.pop(Gpr::Rdi);
+                let helper = if op == 0xA4 { wasm_f64_min as *const () as usize } else { wasm_f64_max as *const () as usize };
+                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0); // and rsp, -16
+                a.call_external(helper);
+                a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                a.push(Gpr::Rax);
+            }
+            0xA6 => {
+                // f64.copysign
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                a.mov_ri64(Gpr::Rdx, 0x7FFF_FFFF_FFFF_FFFFu64);
+                a.and_rr64(Gpr::Rax, Gpr::Rdx);
+                a.mov_ri64(Gpr::Rdx, 0x8000_0000_0000_0000u64);
+                a.and_rr64(Gpr::Rcx, Gpr::Rdx);
+                a.or_rr64(Gpr::Rax, Gpr::Rcx);
+                a.push(Gpr::Rax);
+            }
             0xA7 => {
                 // i32.wrap_i64
                 a.pop(Gpr::Rax);
                 a.mov_rr32(Gpr::Rax, Gpr::Rax);
                 a.push(Gpr::Rax);
             }
-            0xA8 => { a.pop(Gpr::Rax); a.movd_xmm_gpr(Xmm::Xmm0, Gpr::Rax); a.cvttss2si(Gpr::Rax, Xmm::Xmm0, false); a.push(Gpr::Rax); }
-            0xAA => { a.pop(Gpr::Rax); a.movq_xmm_gpr(Xmm::Xmm0, Gpr::Rax); a.cvttsd2si(Gpr::Rax, Xmm::Xmm0, false); a.push(Gpr::Rax); }
+            0xA8 => {
+                a.pop(Gpr::Rdi);
+                a.push(Gpr::Rdi);
+                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                a.call_external(wasm_check_i32_trunc_f32_s as *const () as usize);
+                a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                a.test_rr32(Gpr::Rax, Gpr::Rax);
+                a.jcc(Cond::E, trap_overflow);
+                need_overflow_stub = true;
+                a.pop(Gpr::Rax);
+                a.movd_xmm_gpr(Xmm::Xmm0, Gpr::Rax);
+                a.cvttss2si(Gpr::Rax, Xmm::Xmm0, false);
+                a.push(Gpr::Rax);
+            }
+            0xAA => {
+                a.pop(Gpr::Rdi);
+                a.push(Gpr::Rdi);
+                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                a.call_external(wasm_check_i32_trunc_f64_s as *const () as usize);
+                a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                a.test_rr32(Gpr::Rax, Gpr::Rax);
+                a.jcc(Cond::E, trap_overflow);
+                need_overflow_stub = true;
+                a.pop(Gpr::Rax);
+                a.movq_xmm_gpr(Xmm::Xmm0, Gpr::Rax);
+                a.cvttsd2si(Gpr::Rax, Xmm::Xmm0, false);
+                a.push(Gpr::Rax);
+            }
             0xAC => {
                 // i64.extend_i32_s
                 a.pop(Gpr::Rax);
@@ -1148,8 +1265,36 @@ pub fn compile_function(
                 a.mov_rr32(Gpr::Rax, Gpr::Rax);
                 a.push(Gpr::Rax);
             }
-            0xAE => { a.pop(Gpr::Rax); a.movd_xmm_gpr(Xmm::Xmm0, Gpr::Rax); a.cvttss2si(Gpr::Rax, Xmm::Xmm0, true); a.push(Gpr::Rax); }
-            0xB0 => { a.pop(Gpr::Rax); a.movq_xmm_gpr(Xmm::Xmm0, Gpr::Rax); a.cvttsd2si(Gpr::Rax, Xmm::Xmm0, true); a.push(Gpr::Rax); }
+            0xAE => {
+                a.pop(Gpr::Rdi);
+                a.push(Gpr::Rdi);
+                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                a.call_external(wasm_check_i64_trunc_f32_s as *const () as usize);
+                a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                a.test_rr32(Gpr::Rax, Gpr::Rax);
+                a.jcc(Cond::E, trap_overflow);
+                need_overflow_stub = true;
+                a.pop(Gpr::Rax);
+                a.movd_xmm_gpr(Xmm::Xmm0, Gpr::Rax);
+                a.cvttss2si(Gpr::Rax, Xmm::Xmm0, true);
+                a.push(Gpr::Rax);
+            }
+            0xB0 => {
+                a.pop(Gpr::Rdi);
+                a.push(Gpr::Rdi);
+                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                a.call_external(wasm_check_i64_trunc_f64_s as *const () as usize);
+                a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                a.test_rr32(Gpr::Rax, Gpr::Rax);
+                a.jcc(Cond::E, trap_overflow);
+                need_overflow_stub = true;
+                a.pop(Gpr::Rax);
+                a.movq_xmm_gpr(Xmm::Xmm0, Gpr::Rax);
+                a.cvttsd2si(Gpr::Rax, Xmm::Xmm0, true);
+                a.push(Gpr::Rax);
+            }
             0xB2 => { a.pop(Gpr::Rax); a.cvtsi2ss(Xmm::Xmm0, Gpr::Rax, false); a.movd_gpr_xmm(Gpr::Rax, Xmm::Xmm0); a.push(Gpr::Rax); }
             0xB4 => { a.pop(Gpr::Rax); a.cvtsi2ss(Xmm::Xmm0, Gpr::Rax, true); a.movd_gpr_xmm(Gpr::Rax, Xmm::Xmm0); a.push(Gpr::Rax); }
             0xB6 => { a.pop(Gpr::Rax); a.movq_xmm_gpr(Xmm::Xmm0, Gpr::Rax); a.cvtsd2ss(Xmm::Xmm0, Xmm::Xmm0); a.movd_gpr_xmm(Gpr::Rax, Xmm::Xmm0); a.push(Gpr::Rax); }
@@ -1306,6 +1451,10 @@ pub fn compile_function(
         a.bind_label(trap_oob);
         a.ud2(TrapCode::MemoryOob);
     }
+    if need_overflow_stub {
+        a.bind_label(trap_overflow);
+        a.ud2(TrapCode::IntOverflow);
+    }
 
     a.finalize();
     let machine_code_len = a.code.len();
@@ -1326,15 +1475,6 @@ mod tests {
     use wasm_x32_simdutf::SimdUtfHelperTable;
 
     fn build_sum_loop_wasm() -> Vec<u8> {
-        // (func (export "sum") (param $n i32) (result i32)
-        //   (local $i i32) (local $acc i32)
-        //   (block (loop
-        //     local.get $i; local.get $n; i32.ge_u; br_if 1
-        //     local.get $acc; local.get $i; i32.add; local.set $acc
-        //     local.get $i; i32.const 1; i32.add; local.set $i
-        //     br 0
-        //   ))
-        //   local.get $acc)
         let body = vec![
             0x01, 0x02, 0x7F, // 2 i32 locals ($i=1, $acc=2)
             0x02, 0x40, // block
@@ -1349,13 +1489,9 @@ mod tests {
             0x0B, // end func
         ];
         let mut w = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
-        // Type 0: (i32) -> i32
         w.extend_from_slice(&[0x01, 0x06, 0x01, 0x60, 0x01, 0x7F, 0x01, 0x7F]);
-        // Func 0: type 0
         w.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
-        // Export "sum" -> func 0
         w.extend_from_slice(&[0x07, 0x07, 0x01, 0x03, b's', b'u', b'm', 0x00, 0x00]);
-        // Code section
         let sec_len = (1 + 1 + body.len()) as u8;
         w.extend_from_slice(&[0x0A, sec_len, 0x01, body.len() as u8]);
         w.extend_from_slice(&body);
@@ -1363,23 +1499,15 @@ mod tests {
     }
 
     fn build_simdutf_intrinsic_wasm() -> Vec<u8> {
-        // Imports env::utf8_validate(ptr: i32, len: i32) -> i32 as func 0
-        // Exports check(ptr: i32, len: i32) -> i32 as func 1
         let mut w = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
-        // Type 0: (i32, i32) -> i32
         w.extend_from_slice(&[0x01, 0x07, 0x01, 0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7F]);
-        // Import section: "env"."utf8_validate" func type 0
         let imp = b"\x01\x03env\x0dutf8_validate\x00\x00";
         w.push(0x02);
         w.push(imp.len() as u8);
         w.extend_from_slice(imp);
-        // Func section: 1 local func of type 0 (func index 1)
         w.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
-        // Memory section: 1 page
         w.extend_from_slice(&[0x05, 0x03, 0x01, 0x00, 0x01]);
-        // Export "check" -> func 1
         w.extend_from_slice(&[0x07, 0x09, 0x01, 0x05, b'c', b'h', b'e', b'c', b'k', 0x00, 0x01]);
-        // Code: local.get 0, local.get 1, call 0, end
         let body = [0x00, 0x20, 0x00, 0x20, 0x01, 0x10, 0x00, 0x0B];
         w.extend_from_slice(&[0x0A, (2 + body.len()) as u8, 0x01, body.len() as u8]);
         w.extend_from_slice(&body);
@@ -1436,25 +1564,23 @@ mod tests {
         let bad = unsafe { invoke_jit_i64(cf.code.entry_ptr(), &mut vmctx, 256, 2) }.unwrap();
         assert_eq!(bad, 0);
 
-        // OOB must trap BEFORE entering C++ simdutf!
         let oob = unsafe { invoke_jit_i64(cf.code.entry_ptr(), &mut vmctx, 65530, 16) };
         assert_eq!(oob, Err(TrapCode::MemoryOob));
     }
 
     #[test]
     fn baseline_jit_executes_simd128_i32x4_add() {
-        // v128.const [10,20,30,40], v128.const [32,22,12,2], i32x4.add, i32x4.extract_lane 0 -> 42
-        let mut body = vec![0x00]; // 0 locals
-        body.extend_from_slice(&[0xFD, 12]); // v128.const
+        let mut body = vec![0x00];
+        body.extend_from_slice(&[0xFD, 12]);
         for v in [10i32, 20, 30, 40] { body.extend_from_slice(&v.to_le_bytes()); }
-        body.extend_from_slice(&[0xFD, 12]); // v128.const
+        body.extend_from_slice(&[0xFD, 12]);
         for v in [32i32, 22, 12, 2] { body.extend_from_slice(&v.to_le_bytes()); }
-        body.extend_from_slice(&[0xFD, 0xAE, 0x01]); // i32x4.add (174 = 0xAE 0x01 LEB128)
-        body.extend_from_slice(&[0xFD, 27, 0]); // i32x4.extract_lane 0
-        body.push(0x0B); // end
+        body.extend_from_slice(&[0xFD, 0xAE, 0x01]);
+        body.extend_from_slice(&[0xFD, 27, 0]);
+        body.push(0x0B);
 
         let mut w = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
-        w.extend_from_slice(&[0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F]); // () -> i32
+        w.extend_from_slice(&[0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F]);
         w.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
         w.extend_from_slice(&[0x07, 0x08, 0x01, 0x04, b's', b'i', b'm', b'd', 0x00, 0x00]);
         w.extend_from_slice(&[0x0A, (2 + body.len()) as u8, 0x01, body.len() as u8]);
@@ -1487,7 +1613,7 @@ mod tests {
         w.push(tsec.len() as u8);
         w.extend_from_slice(&tsec);
         w.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
-        w.extend_from_slice(&[0x05, 0x03, 0x01, 0x00, 0x01]); // 1 page memory
+        w.extend_from_slice(&[0x05, 0x03, 0x01, 0x00, 0x01]);
         w.extend_from_slice(&[0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00]);
         w.push(0x0A);
         w.push((2 + body.len()) as u8);
@@ -1505,62 +1631,50 @@ mod tests {
 
     #[test]
     fn wasm2_spec_opcodes_i32_i64_f32_f64_mem_control() {
-        // i32.clz(0x000F_0000) == 12
         assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &[0x00, 0x20, 0x00, 0x67, 0x0B], 0x000F_0000, 0).unwrap() as i32, 12);
-        // i32.ctz(0x0008_0000) == 19
         assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &[0x00, 0x20, 0x00, 0x68, 0x0B], 0x0008_0000, 0).unwrap() as i32, 19);
-        // i32.popcnt(0xF0F0_5555) == 16
         assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &[0x00, 0x20, 0x00, 0x69, 0x0B], 0xF0F0_5555u32 as i64, 0).unwrap() as i32, 16);
-        // i32.rotl(0x8000_0001, 1) == 3
         assert_eq!(run_single_fn(&[ValType::I32, ValType::I32], &[ValType::I32], &[0x00, 0x20, 0x00, 0x20, 0x01, 0x77, 0x0B], 0x8000_0001u32 as i64, 1).unwrap() as i32, 3);
-        // i32.extend8_s(0x80) == -128
         assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &[0x00, 0x20, 0x00, 0xC0, 0x0B], 0x80, 0).unwrap() as i32, -128);
-
-        // i64.rem_s(-100, 7) == -2
         assert_eq!(run_single_fn(&[ValType::I64, ValType::I64], &[ValType::I64], &[0x00, 0x20, 0x00, 0x20, 0x01, 0x81, 0x0B], -100, 7).unwrap(), -2);
-        // i64.gt_s(-1, -5) == 1
         assert_eq!(run_single_fn(&[ValType::I64, ValType::I64], &[ValType::I32], &[0x00, 0x20, 0x00, 0x20, 0x01, 0x55, 0x0B], -1, -5).unwrap() as i32, 1);
 
-        // select(10, 20, 0) == 20, select(10, 20, 1) == 10
         let sel_body = [0x00, 0x41, 10, 0x41, 20, 0x20, 0x00, 0x1B, 0x0B];
         assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &sel_body, 0, 0).unwrap() as i32, 20);
         assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &sel_body, 1, 0).unwrap() as i32, 10);
 
-        // br_table dispatch: 0->100, 1->200, default->300
         let brt = [
             0x00,
-            0x02, 0x40, // outer block (depth 2 -> default)
-              0x02, 0x40, // mid block (depth 1 -> case 1)
-                0x02, 0x40, // inner block (depth 0 -> case 0)
+            0x02, 0x40,
+              0x02, 0x40,
+                0x02, 0x40,
                   0x20, 0x00,
-                  0x0E, 0x02, 0x00, 0x01, 0x02, // br_table [0, 1] default 2
+                  0x0E, 0x02, 0x00, 0x01, 0x02,
                 0x0B,
-                0x41, 0xE4, 0x00, 0x0F, // return 100
+                0x41, 0xE4, 0x00, 0x0F,
               0x0B,
-              0x41, 0xC8, 0x01, 0x0F, // return 200
+              0x41, 0xC8, 0x01, 0x0F,
             0x0B,
-            0x41, 0xAC, 0x02, // 300
+            0x41, 0xAC, 0x02,
             0x0B,
         ];
         assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &brt, 0, 0).unwrap() as i32, 100);
         assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &brt, 1, 0).unwrap() as i32, 200);
         assert_eq!(run_single_fn(&[ValType::I32], &[ValType::I32], &brt, 99, 0).unwrap() as i32, 300);
 
-        // f64.sqrt(9.0) + f64(3.5) -> i32.trunc_f64_s == 6
         let mut f64_body = vec![0x00, 0x44];
         f64_body.extend_from_slice(&9.0f64.to_le_bytes());
-        f64_body.push(0x9F); // f64.sqrt
+        f64_body.push(0x9F);
         f64_body.push(0x44);
         f64_body.extend_from_slice(&3.5f64.to_le_bytes());
-        f64_body.extend_from_slice(&[0xA0, 0xAA, 0x0B]); // f64.add, i32.trunc_f64_s, end
+        f64_body.extend_from_slice(&[0xA0, 0xAA, 0x0B]);
         assert_eq!(run_single_fn(&[], &[ValType::I32], &f64_body, 0, 0).unwrap() as i32, 6);
 
-        // memory.size == 1, i32.store8(0, 0xFE) + i32.load8_s(0) == -2
         let mem_body = [
             0x00,
-            0x41, 0x00, 0x41, 0xFE, 0x01, 0x3A, 0x00, 0x00, // i32.store8
-            0x41, 0x00, 0x2C, 0x00, 0x00,                   // i32.load8_s
-            0x3F, 0x00, 0x6A,                               // + memory.size -> -1
+            0x41, 0x00, 0x41, 0xFE, 0x01, 0x3A, 0x00, 0x00,
+            0x41, 0x00, 0x2C, 0x00, 0x00,
+            0x3F, 0x00, 0x6A,
             0x0B,
         ];
         assert_eq!(run_single_fn(&[], &[ValType::I32], &mem_body, 0, 0).unwrap() as i32, -1);
