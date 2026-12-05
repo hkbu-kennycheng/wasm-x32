@@ -844,30 +844,6 @@ impl Assembler {
         self.emit_modrm(0b11, dst.enc(), src.enc());
     }
 
-    pub fn pand(&mut self, dst: Xmm, src: Xmm) {
-        self.emit_u8(0x66);
-        self.emit_rex(false, dst.hi(), false, src.hi());
-        self.emit_u8(0x0F);
-        self.emit_u8(0xDB);
-        self.emit_modrm(0b11, dst.enc(), src.enc());
-    }
-
-    pub fn por(&mut self, dst: Xmm, src: Xmm) {
-        self.emit_u8(0x66);
-        self.emit_rex(false, dst.hi(), false, src.hi());
-        self.emit_u8(0x0F);
-        self.emit_u8(0xEB);
-        self.emit_modrm(0b11, dst.enc(), src.enc());
-    }
-
-    pub fn pxor(&mut self, dst: Xmm, src: Xmm) {
-        self.emit_u8(0x66);
-        self.emit_rex(false, dst.hi(), false, src.hi());
-        self.emit_u8(0x0F);
-        self.emit_u8(0xEF);
-        self.emit_modrm(0b11, dst.enc(), src.enc());
-    }
-
     pub fn pshufd(&mut self, dst: Xmm, src: Xmm, imm8: u8) {
         self.emit_u8(0x66);
         self.emit_rex(false, dst.hi(), false, src.hi());
