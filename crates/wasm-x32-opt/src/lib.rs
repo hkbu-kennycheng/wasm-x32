@@ -634,11 +634,29 @@ impl<'a> T2Ctx<'a> {
         Ok(())
     }
 
-    fn emit_i32_to_reg(&mut self, v: VVal) -> Result<Gpr, String> {
+    fn vval_gpr(v: VVal) -> Vec<Gpr> {
         match v {
-            VVal::GprI32(g, _) => Ok(g),
+            VVal::GprI32(g, _) | VVal::GprI64(g) => vec![g],
+            _ => Vec::new(),
+        }
+    }
+
+    fn vval_xmm(v: VVal) -> Vec<Xmm> {
+        match v {
+            VVal::XmmF32(x) | VVal::XmmF64(x) => vec![x],
+            _ => Vec::new(),
+        }
+    }
+
+    fn emit_i32_to_reg(&mut self, v: VVal) -> Result<Gpr, String> {
+        self.emit_i32_to_reg_avoid(v, &[])
+    }
+
+    fn emit_i32_to_reg_avoid(&mut self, v: VVal, avoid: &[Gpr]) -> Result<Gpr, String> {
+        match v {
+            VVal::GprI32(g, _) if !avoid.contains(&g) => Ok(g),
             _ => {
-                let d = self.alloc_gpr(&[])?;
+                let d = self.alloc_gpr(avoid)?;
                 self.materialize_i32(v, d)?;
                 Ok(d)
             }
@@ -646,10 +664,14 @@ impl<'a> T2Ctx<'a> {
     }
 
     fn emit_i64_to_reg(&mut self, v: VVal) -> Result<Gpr, String> {
+        self.emit_i64_to_reg_avoid(v, &[])
+    }
+
+    fn emit_i64_to_reg_avoid(&mut self, v: VVal, avoid: &[Gpr]) -> Result<Gpr, String> {
         match v {
-            VVal::GprI64(g) => Ok(g),
+            VVal::GprI64(g) if !avoid.contains(&g) => Ok(g),
             _ => {
-                let d = self.alloc_gpr(&[])?;
+                let d = self.alloc_gpr(avoid)?;
                 self.materialize_i64(v, d)?;
                 Ok(d)
             }
@@ -993,7 +1015,8 @@ fn emit_t2_body(
                 let val1 = ctx.vstack.pop().ok_or("select val1")?;
                 match val1 {
                     VVal::ConstI32(_) | VVal::LocalI32(_) | VVal::GprI32(_, _) => {
-                        let dst = ctx.emit_i32_to_reg(val1)?;
+                        let mut av = T2Ctx::vval_gpr(val2); av.extend(T2Ctx::vval_gpr(cond));
+                        let dst = ctx.emit_i32_to_reg_avoid(val1, &av)?;
                         ctx.materialize_i32(val2, Gpr::R11)?;
                         match cond {
                             VVal::GprI32(cg, _) => ctx.a.test_rr32(cg, cg),
@@ -1011,7 +1034,8 @@ fn emit_t2_body(
                         ctx.vstack.push(VVal::GprI32(dst, None));
                     }
                     VVal::ConstI64(_) | VVal::LocalI64(_) | VVal::GprI64(_) => {
-                        let dst = ctx.emit_i64_to_reg(val1)?;
+                        let mut av = T2Ctx::vval_gpr(val2); av.extend(T2Ctx::vval_gpr(cond));
+                        let dst = ctx.emit_i64_to_reg_avoid(val1, &av)?;
                         ctx.materialize_i64(val2, Gpr::R11)?;
                         match cond {
                             VVal::GprI32(cg, _) => ctx.a.test_rr32(cg, cg),
@@ -1139,7 +1163,8 @@ fn emit_t2_body(
                     }
                     (VVal::GprI32(lg, _), VVal::GprI32(rg, _)) => ctx.a.cmp_rr32(lg, rg),
                     _ => {
-                        let tmp = ctx.emit_i32_to_reg(lhs)?;
+                        let av = T2Ctx::vval_gpr(rhs);
+                        let tmp = ctx.emit_i32_to_reg_avoid(lhs, &av)?;
                         if let VVal::ConstI32(c) = rhs {
                             ctx.a.cmp_ri32(tmp, c);
                         } else {
@@ -1214,7 +1239,8 @@ fn emit_t2_body(
                 };
                 let rhs = ctx.vstack.pop().ok_or("underflow")?;
                 let lhs = ctx.vstack.pop().ok_or("underflow")?;
-                let lg = ctx.emit_i64_to_reg(lhs)?;
+                let av = T2Ctx::vval_gpr(rhs);
+                let lg = ctx.emit_i64_to_reg_avoid(lhs, &av)?;
                 if let VVal::ConstI64(c) = rhs {
                     if let Ok(c32) = i32::try_from(c) {
                         ctx.a.cmp_ri64(lg, c32);
@@ -1318,7 +1344,8 @@ fn emit_t2_body(
                         lg
                     }
                     _ => {
-                        let d = ctx.emit_i32_to_reg(lhs)?;
+                        let av = T2Ctx::vval_gpr(rhs);
+                        let d = ctx.emit_i32_to_reg_avoid(lhs, &av)?;
                         if let VVal::ConstI32(c) = rhs {
                             ctx.a.add_ri32(d, c);
                         } else {
@@ -1338,7 +1365,8 @@ fn emit_t2_body(
                     ctx.vstack.push(VVal::ConstI32(x.wrapping_sub(y)));
                     continue;
                 }
-                let dst = ctx.emit_i32_to_reg(lhs)?;
+                let av = T2Ctx::vval_gpr(rhs);
+                let dst = ctx.emit_i32_to_reg_avoid(lhs, &av)?;
                 match rhs {
                     VVal::GprI32(rg, _) => ctx.a.sub_rr32(dst, rg),
                     VVal::LocalI32(rr) if ctx.local_gpr_opt(rr).is_some() => {
@@ -1359,7 +1387,8 @@ fn emit_t2_body(
                     ctx.vstack.push(VVal::ConstI32(x.wrapping_mul(y)));
                     continue;
                 }
-                let dst = ctx.emit_i32_to_reg(lhs)?;
+                let av = T2Ctx::vval_gpr(rhs);
+                let dst = ctx.emit_i32_to_reg_avoid(lhs, &av)?;
                 match rhs {
                     VVal::GprI32(rg, _) => ctx.a.imul_rr32(dst, rg),
                     VVal::LocalI32(rr) if ctx.local_gpr_opt(rr).is_some() => {
@@ -1402,7 +1431,8 @@ fn emit_t2_body(
                         lg
                     }
                     _ => {
-                        let d = ctx.emit_i32_to_reg(lhs)?;
+                        let av = T2Ctx::vval_gpr(rhs);
+                        let d = ctx.emit_i32_to_reg_avoid(lhs, &av)?;
                         if let VVal::ConstI32(c) = rhs {
                             ctx.a.and_ri32(d, c);
                         } else {
@@ -1436,7 +1466,8 @@ fn emit_t2_body(
                         lg
                     }
                     _ => {
-                        let d = ctx.emit_i32_to_reg(lhs)?;
+                        let av = T2Ctx::vval_gpr(rhs);
+                        let d = ctx.emit_i32_to_reg_avoid(lhs, &av)?;
                         if let VVal::ConstI32(c) = rhs {
                             ctx.a.or_ri32(d, c);
                         } else {
@@ -1470,7 +1501,8 @@ fn emit_t2_body(
                         lg
                     }
                     _ => {
-                        let d = ctx.emit_i32_to_reg(lhs)?;
+                        let av = T2Ctx::vval_gpr(rhs);
+                        let d = ctx.emit_i32_to_reg_avoid(lhs, &av)?;
                         ctx.materialize_i32(rhs, Gpr::R11)?;
                         ctx.a.xor_rr32(d, Gpr::R11);
                         d
@@ -1531,7 +1563,8 @@ fn emit_t2_body(
                     let d = match lhs {
                         VVal::GprI32(g, _) if g != Gpr::Rcx => g,
                         _ => {
-                            let d = ctx.alloc_gpr(&[Gpr::Rcx])?;
+                            let mut av = T2Ctx::vval_gpr(rhs); av.push(Gpr::Rcx);
+                            let d = ctx.alloc_gpr(&av)?;
                             ctx.materialize_i32(lhs, d)?;
                             d
                         }
@@ -1613,7 +1646,8 @@ fn emit_t2_body(
                     ctx.vstack.push(VVal::ConstI64(res));
                     continue;
                 }
-                let dst = ctx.emit_i64_to_reg(lhs)?;
+                let av = T2Ctx::vval_gpr(rhs);
+                let dst = ctx.emit_i64_to_reg_avoid(lhs, &av)?;
                 match rhs {
                     VVal::GprI64(rg) => match op {
                         0x7C => ctx.a.add_rr64(dst, rg),
@@ -1693,7 +1727,8 @@ fn emit_t2_body(
                     let d = match lhs {
                         VVal::GprI64(g) if g != Gpr::Rcx => g,
                         _ => {
-                            let d = ctx.alloc_gpr(&[Gpr::Rcx])?;
+                            let mut av = T2Ctx::vval_gpr(rhs); av.push(Gpr::Rcx);
+                            let d = ctx.alloc_gpr(&av)?;
                             ctx.materialize_i64(lhs, d)?;
                             d
                         }
@@ -1825,7 +1860,8 @@ fn emit_t2_body(
                         rx
                     }
                     _ => {
-                        let d = ctx.alloc_xmm(&[])?;
+                        let av = T2Ctx::vval_xmm(rhs);
+                        let d = ctx.alloc_xmm(&av)?;
                         ctx.materialize_f32(lhs, d)?;
                         match rhs {
                             VVal::ConstF32(bits) => ctx.a.sse_ss_const(sse_op, d, bits),
@@ -1959,7 +1995,8 @@ fn emit_t2_body(
                         rx
                     }
                     _ => {
-                        let d = ctx.alloc_xmm(&[])?;
+                        let av = T2Ctx::vval_xmm(rhs);
+                        let d = ctx.alloc_xmm(&av)?;
                         ctx.materialize_f64(lhs, d)?;
                         match rhs {
                             VVal::ConstF64(bits) => ctx.a.sse_sd_const(sse_op, d, bits),
