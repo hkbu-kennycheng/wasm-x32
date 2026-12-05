@@ -649,6 +649,7 @@ pub fn compile_function(
     };
 
     let mut last_was_v128 = false;
+    let mut prev_was_v128 = false;
 
     while r.remaining() > 0 {
         let op = r.read_u8()?;
@@ -1056,20 +1057,45 @@ pub fn compile_function(
                 }
             }
             0x1B | 0x1C => {
-                // select / typed select: pops cond, val2, val1 -> pushes cond ? val1 : val2
+                let mut is_v128_sel = false;
                 if op == 0x1C {
                     let n = r.read_u32_leb()?;
                     for _ in 0..n {
-                        let _ = r.read_u8()?;
+                        let t = r.read_u8()?;
+                        if t == 0x7B {
+                            is_v128_sel = true;
+                        } else if t == 0x70 || t == 0x6F {
+                            return Err("ref select not supported".into());
+                        }
                     }
+                } else if prev_was_v128 {
+                    is_v128_sel = true;
                 }
-                a.pop(Gpr::Rdx); // cond
-                a.pop(Gpr::Rcx); // val2
-                a.pop(Gpr::Rax); // val1
-                a.test_rr32(Gpr::Rdx, Gpr::Rdx);
-                a.cmovcc64(Cond::E, Gpr::Rax, Gpr::Rcx);
-                a.push(Gpr::Rax);
-                stack_height = stack_height.saturating_sub(2);
+                if is_v128_sel {
+                    a.pop(Gpr::Rdx);
+                    a.pop(Gpr::Rcx);
+                    a.pop(Gpr::R8);
+                    a.pop(Gpr::Rax);
+                    a.pop(Gpr::R9);
+                    a.test_rr32(Gpr::Rdx, Gpr::Rdx);
+                    a.cmovcc64(Cond::E, Gpr::Rax, Gpr::Rcx);
+                    a.cmovcc64(Cond::E, Gpr::R9, Gpr::R8);
+                    a.push(Gpr::R9);
+                    a.push(Gpr::Rax);
+                    stack_height = stack_height.saturating_sub(3);
+                    prev_was_v128 = false;
+                    last_was_v128 = true;
+                } else {
+                    a.pop(Gpr::Rdx);
+                    a.pop(Gpr::Rcx);
+                    a.pop(Gpr::Rax);
+                    a.test_rr32(Gpr::Rdx, Gpr::Rdx);
+                    a.cmovcc64(Cond::E, Gpr::Rax, Gpr::Rcx);
+                    a.push(Gpr::Rax);
+                    stack_height = stack_height.saturating_sub(2);
+                    prev_was_v128 = false;
+                    last_was_v128 = false;
+                }
             }
             0x20 => {
                 let idx = r.read_u32_leb()?;
@@ -1080,11 +1106,13 @@ pub fn compile_function(
                     a.mov_rm64(Gpr::Rax, Gpr::Rbp, off);
                     a.push(Gpr::Rax);
                     stack_height += 2;
+                    prev_was_v128 = last_was_v128;
                     last_was_v128 = true;
                 } else {
                     a.mov_rm64(Gpr::Rax, Gpr::Rbp, off);
                     a.push(Gpr::Rax);
                     stack_height += 1;
+                    prev_was_v128 = last_was_v128;
                     last_was_v128 = false;
                 }
             }
