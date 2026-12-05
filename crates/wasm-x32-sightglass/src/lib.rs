@@ -20,7 +20,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::slice;
 
-use wasm_x32_baseline::{compile_function, set_bench_hooks, CompileOptions, CompiledFunction};
+use wasm_x32_baseline::{compile_function as compile_tier1, set_bench_hooks, CompileOptions, CompiledFunction};
+use wasm_x32_opt::compile_function_tier2;
 use wasm_x32_frontend::{parse_module, ExportKind, FuncIdx, ModuleInfo, ValType};
 use wasm_x32_runtime::{invoke_jit_i64, LinearMemory, VMContext};
 use wasm_x32_simdutf::SimdUtfHelperTable;
@@ -103,6 +104,7 @@ struct BenchState {
     stdout_path: Option<PathBuf>,
     stderr_path: Option<PathBuf>,
     compile_opts: CompileOptions,
+    use_tier1_only: bool,
 
     compilation_timer: *mut u8,
     compilation_start: extern "C" fn(*mut u8),
@@ -168,11 +170,13 @@ pub unsafe extern "C" fn wasm_bench_create(
     let stderr_path = read_opt_str(cfg.stderr_path_ptr, cfg.stderr_path_len).map(PathBuf::from);
     let flags = read_opt_str(cfg.execution_flags_ptr, cfg.execution_flags_len).unwrap_or_default();
     let poison_upper_bits = flags.split_whitespace().any(|f| f == "poison-upper-bits" || f == "--poison-upper-bits");
+    let use_tier1_only = flags.split_whitespace().any(|f| f == "tier1" || f == "--tier1");
 
     let state = Box::new(BenchState {
         stdout_path,
         stderr_path,
         compile_opts: CompileOptions { poison_upper_bits },
+        use_tier1_only,
         compilation_timer: cfg.compilation_timer,
         compilation_start: cfg.compilation_start,
         compilation_end: cfg.compilation_end,
@@ -235,7 +239,7 @@ pub unsafe extern "C" fn wasm_bench_compile(
     let entry_result_type = module
         .func_type_of(entry_func)
         .and_then(|ft| ft.results.first().copied());
-    let compiled = match compile_function(&st.wasm_bytes, &module, entry_func, st.compile_opts) {
+    let compiled = match if st.use_tier1_only { compile_tier1(&st.wasm_bytes, &module, entry_func, st.compile_opts) } else { compile_function_tier2(&st.wasm_bytes, &module, entry_func, st.compile_opts) } {
         Ok(c) => c,
         Err(e) => {
             (st.compilation_end)(st.compilation_timer);

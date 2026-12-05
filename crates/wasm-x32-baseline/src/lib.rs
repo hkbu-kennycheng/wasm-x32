@@ -61,6 +61,14 @@ extern "C" fn wasm_x32_bench_end_trampoline() {
     });
 }
 
+pub fn bench_start_trampoline_ptr() -> usize {
+    wasm_x32_bench_start_trampoline as *const () as usize
+}
+
+pub fn bench_end_trampoline_ptr() -> usize {
+    wasm_x32_bench_end_trampoline as *const () as usize
+}
+
 extern "C" fn wasm_f32_min(a_bits: u32, b_bits: u32) -> u32 {
     let a = f32::from_bits(a_bits);
     let b = f32::from_bits(b_bits);
@@ -358,7 +366,20 @@ impl<'a> BodyReader<'a> {
         }
         Err("invalid i32 LEB128".into())
     }
-    fn read_i64_leb(&mut self) -> Result<i64, String> {
+    fn read_u64_leb(&mut self) -> Result<u64, String> {
+        let mut res = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let b = self.read_u8()?;
+            res |= ((b & 0x7F) as u64) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(res);
+            }
+            shift += 7;
+        }
+        Err("invalid u64 LEB128".into())
+    }
+        fn read_i64_leb(&mut self) -> Result<i64, String> {
         let mut res = 0i64;
         let mut shift = 0u32;
         for _ in 0..10 {
@@ -606,17 +627,35 @@ pub fn compile_function(
     let mut need_indirect_stub = false;
     // Helper: 64-bit exact bounds check for [r11 (zero-extended) + offset .. + size] <= r15.
     // Returns effective disp32 (0 if offset > i32::MAX, having added offset into r11).
-    let emit_mem_check = |a: &mut Assembler, offset: u32, size: u64, need_oob: &mut bool| -> i32 {
-        a.mov_rr32(Gpr::R11, Gpr::R11);
-        a.mov_ri64(Gpr::Rdx, (offset as u64) + size);
+    let is_mem64 = module.memories.first().map(|m| m.is_memory64).unwrap_or(false);
+    let read_mem_offset = |r: &mut BodyReader<'_>| -> Result<u64, String> {
+        if is_mem64 {
+            r.read_u64_leb()
+        } else {
+            Ok(r.read_u32_leb()? as u64)
+        }
+    };
+    let emit_mem_check = |a: &mut Assembler, offset: u64, size: u64, need_oob: &mut bool| -> i32 {
+        if !is_mem64 {
+            a.mov_rr32(Gpr::R11, Gpr::R11);
+        }
+        let Some(end_off) = offset.checked_add(size) else {
+            a.jmp(trap_oob);
+            *need_oob = true;
+            return 0;
+        };
+        a.mov_ri64(Gpr::Rdx, end_off);
         a.add_rr64(Gpr::Rdx, Gpr::R11);
+        if is_mem64 {
+            a.jcc(Cond::B, trap_oob);
+        }
         a.cmp_rr64(Gpr::Rdx, Gpr::R15);
         a.jcc(Cond::A, trap_oob);
         *need_oob = true;
-        if offset <= (i32::MAX as u32) - 16 {
+        if offset <= (i32::MAX as u64) - 16 {
             offset as i32
         } else {
-            a.mov_ri64(Gpr::Rdx, offset as u64);
+            a.mov_ri64(Gpr::Rdx, offset);
             a.add_rr64(Gpr::R11, Gpr::Rdx);
             0
         }
@@ -711,12 +750,13 @@ pub fn compile_function(
                 0x28..=0x3E => {
                     let align = r.read_u32_leb()?;
                     if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
-                    let _ = r.read_u32_leb()?;
+                    let _ = read_mem_offset(&mut r)?;
                 }
                 0x40 => {
                 let mem_idx = r.read_u32_leb()?;
                 if mem_idx != 0 { return Err("multi-memory not supported".into()); }
                 a.pop(Gpr::Rsi);
+                if !is_mem64 { a.mov_rr32(Gpr::Rsi, Gpr::Rsi); }
                 a.mov_rr64(Gpr::Rdi, Gpr::R12);
                 a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
                 a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
@@ -751,7 +791,7 @@ pub fn compile_function(
                 0xFD => {
                     let simd_op = r.read_u32_leb()?;
                     match simd_op {
-                        0..=11 | 92 | 93 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
+                        0..=11 | 92 | 93 => { let _ = r.read_u32_leb()?; let _ = read_mem_offset(&mut r)?; }
                         12 | 13 => { let _ = r.read_bytes(16)?; }
                         15..=20 | 82 => {}
                         21..=34 => { let _ = r.read_u8()?; }
@@ -1175,7 +1215,7 @@ pub fn compile_function(
                 // i32.load / f32.load
                 let align = r.read_u32_leb()?;
                 if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
-                let offset = r.read_u32_leb()?;
+                let offset = read_mem_offset(&mut r)?;
                 a.pop(Gpr::R11);
                 let disp = emit_mem_check(&mut a, offset, 4, &mut need_oob_stub);
                 a.mov_rm32_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp);
@@ -1185,7 +1225,7 @@ pub fn compile_function(
                 // i64.load / f64.load
                 let align = r.read_u32_leb()?;
                 if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
-                let offset = r.read_u32_leb()?;
+                let offset = read_mem_offset(&mut r)?;
                 a.pop(Gpr::R11);
                 let disp = emit_mem_check(&mut a, offset, 8, &mut need_oob_stub);
                 a.mov_rm64_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp);
@@ -1195,7 +1235,7 @@ pub fn compile_function(
                 // Sub-word loads: load8_s/u, load16_s/u, load32_s/u
                 let align = r.read_u32_leb()?;
                 if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
-                let offset = r.read_u32_leb()?;
+                let offset = read_mem_offset(&mut r)?;
                 let size = match op {
                     0x2C | 0x2D | 0x30 | 0x31 => 1,
                     0x2E | 0x2F | 0x32 | 0x33 => 2,
@@ -1222,7 +1262,7 @@ pub fn compile_function(
                 // i32.store / f32.store
                 let align = r.read_u32_leb()?;
                 if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
-                let offset = r.read_u32_leb()?;
+                let offset = read_mem_offset(&mut r)?;
                 a.pop(Gpr::Rax);
                 a.pop(Gpr::R11);
                 stack_height = stack_height.saturating_sub(2);
@@ -1233,7 +1273,7 @@ pub fn compile_function(
                 // i64.store / f64.store
                 let align = r.read_u32_leb()?;
                 if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
-                let offset = r.read_u32_leb()?;
+                let offset = read_mem_offset(&mut r)?;
                 a.pop(Gpr::Rax);
                 a.pop(Gpr::R11);
                 stack_height = stack_height.saturating_sub(2);
@@ -1244,7 +1284,7 @@ pub fn compile_function(
                 // Sub-word stores: store8 / store16 / store32
                 let align = r.read_u32_leb()?;
                 if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
-                let offset = r.read_u32_leb()?;
+                let offset = read_mem_offset(&mut r)?;
                 let size = match op {
                     0x3A | 0x3C => 1,
                     0x3B | 0x3D => 2,
@@ -1265,9 +1305,9 @@ pub fn compile_function(
                 // memory.size -> r15 >> 16
                 let mem_idx = r.read_u32_leb()?;
                 if mem_idx != 0 { return Err("multi-memory not supported".into()); }
-                a.mov_rr32(Gpr::Rax, Gpr::R15);
+                a.mov_rr64(Gpr::Rax, Gpr::R15);
                 a.mov_ri32(Gpr::Rcx, 16);
-                a.shr_cl32(Gpr::Rax);
+                a.shr_cl64(Gpr::Rax);
                 a.push(Gpr::Rax);
                 stack_height += 1;
             }
@@ -1964,6 +2004,7 @@ pub fn compile_function(
                         a.pop(Gpr::R8);  // len
                         a.pop(Gpr::Rcx); // src
                         a.pop(Gpr::Rdx); // dst
+                        if !is_mem64 { a.mov_rr32(Gpr::Rdx, Gpr::Rdx); }
                         stack_height = stack_height.saturating_sub(3);
                         a.mov_ri32(Gpr::Rsi, data_idx as i32);
                         a.mov_rr64(Gpr::Rdi, Gpr::R12);
@@ -1991,6 +2032,7 @@ pub fn compile_function(
                         a.pop(Gpr::Rcx); // len
                         a.pop(Gpr::Rdx); // src
                         a.pop(Gpr::Rsi); // dst
+                        if !is_mem64 { a.mov_rr32(Gpr::Rcx, Gpr::Rcx); a.mov_rr32(Gpr::Rdx, Gpr::Rdx); a.mov_rr32(Gpr::Rsi, Gpr::Rsi); }
                         stack_height = stack_height.saturating_sub(3);
                         a.mov_rr64(Gpr::Rdi, Gpr::R12);
                         a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
@@ -2007,6 +2049,7 @@ pub fn compile_function(
                         a.pop(Gpr::Rcx); // len
                         a.pop(Gpr::Rdx); // val
                         a.pop(Gpr::Rsi); // dst
+                        if !is_mem64 { a.mov_rr32(Gpr::Rcx, Gpr::Rcx); a.mov_rr32(Gpr::Rsi, Gpr::Rsi); }
                         stack_height = stack_height.saturating_sub(3);
                         a.mov_rr64(Gpr::Rdi, Gpr::R12);
                         a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
@@ -2071,7 +2114,7 @@ pub fn compile_function(
                     0 => {
                         let align = r.read_u32_leb()?;
                         if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
-                        let offset = r.read_u32_leb()?;
+                        let offset = read_mem_offset(&mut r)?;
                         a.pop(Gpr::R11);
                         let disp = emit_mem_check(&mut a, offset, 16, &mut need_oob_stub);
                         a.mov_rm64_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp + 8);
@@ -2084,7 +2127,7 @@ pub fn compile_function(
                     11 => {
                         let align = r.read_u32_leb()?;
                         if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
-                        let offset = r.read_u32_leb()?;
+                        let offset = read_mem_offset(&mut r)?;
                         a.pop(Gpr::Rax);
                         a.pop(Gpr::Rcx);
                         a.pop(Gpr::R11);
@@ -2170,7 +2213,7 @@ pub fn compile_function(
                     1..=10 | 92 | 93 => {
                         let align = r.read_u32_leb()?;
                         if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
-                        let offset = r.read_u32_leb()?;
+                        let offset = read_mem_offset(&mut r)?;
                         let size: u64 = match simd_op {
                             7 => 1,
                             8 => 2,

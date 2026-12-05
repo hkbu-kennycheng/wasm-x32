@@ -78,8 +78,11 @@ impl SpecInstance {
                 data_segs_vec.push(wasm[src..src + len].to_vec());
             } else {
                 if let Some(mem) = memory.as_mut() {
+                    if seg.offset > mem.len() as u64 || (seg.offset as usize).saturating_add(len) > mem.len() {
+                        return Err("active data segment out of bounds".into());
+                    }
                     let start = seg.offset as usize;
-                    if start.saturating_add(len) > mem.len() {
+                    if false {
                         return Err("active data segment out of bounds".into());
                     }
                     mem.as_mut_slice()[start..start + len]

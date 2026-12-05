@@ -104,6 +104,7 @@ pub struct MemoryPlan {
     pub min_pages: u32,
     pub max_pages: Option<u32>,
     pub mode: MemoryGuardMode,
+    pub is_memory64: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,7 +161,7 @@ pub struct ElemSegment {
 #[derive(Debug, Clone)]
 pub struct DataSegment {
     pub mem_idx: MemIdx,
-    pub offset: u32,
+    pub offset: u64,
     pub data_offset: u32,
     pub data_len: u32,
     pub is_passive: bool,
@@ -315,12 +316,26 @@ impl<'a> Reader<'a> {
         Err(DecodeError::InvalidLeb128)
     }
 
-    fn read_limits(&mut self) -> Result<(u32, Option<u32>), DecodeError> {
+    fn read_u64_leb(&mut self) -> Result<u64, DecodeError> {
+        let mut result = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let b = self.read_u8()?;
+            result |= ((b & 0x7F) as u64) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(result);
+            }
+            shift += 7;
+        }
+        Err(DecodeError::InvalidLeb128)
+    }
+
+    fn read_limits_ex(&mut self) -> Result<(u32, Option<u32>, bool), DecodeError> {
         let flag = self.read_u8()?;
         match flag {
             0x00 => {
                 let min = self.read_u32_leb()?;
-                Ok((min, None))
+                Ok((min, None, false))
             }
             0x01 => {
                 let min = self.read_u32_leb()?;
@@ -328,10 +343,30 @@ impl<'a> Reader<'a> {
                 if min > max {
                     return Err(DecodeError::MemoryLimitExceeded(min));
                 }
-                Ok((min, Some(max)))
+                Ok((min, Some(max), false))
+            }
+            0x04 => {
+                let min = self.read_u64_leb()?;
+                if min > 65536 {
+                    return Err(DecodeError::MemoryLimitExceeded(min.min(u32::MAX as u64) as u32));
+                }
+                Ok((min as u32, None, true))
+            }
+            0x05 => {
+                let min = self.read_u64_leb()?;
+                let max = self.read_u64_leb()?;
+                if min > max || min > 65536 {
+                    return Err(DecodeError::MemoryLimitExceeded(min.min(u32::MAX as u64) as u32));
+                }
+                Ok((min as u32, Some(max.min(65536) as u32), true))
             }
             other => Err(DecodeError::InvalidLimitsFlag(other)),
         }
+    }
+
+    fn read_limits(&mut self) -> Result<(u32, Option<u32>), DecodeError> {
+        let (min, max, _is64) = self.read_limits_ex()?;
+        Ok((min, max))
     }
 
     fn read_name_into(&mut self, arena: &mut Vec<u8>) -> Result<NameSpan, DecodeError> {
@@ -501,11 +536,12 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             ImportKind::Table { min, max }
                         }
                         0x02 => {
-                            let (min_pages, max_pages) = sr.read_limits()?;
+                            let (min_pages, max_pages, is_memory64) = sr.read_limits_ex()?;
                             let plan = MemoryPlan {
                                 min_pages,
                                 max_pages,
                                 mode: MemoryGuardMode::MicroGuard64K,
+                                is_memory64,
                             };
                             info.memories.push(plan);
                             ImportKind::Memory(plan)
@@ -545,7 +581,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                 // Memory section
                 let count = sr.read_u32_leb()?;
                 for _ in 0..count {
-                    let (min_pages, max_pages) = sr.read_limits()?;
+                    let (min_pages, max_pages, is_memory64) = sr.read_limits_ex()?;
                     if min_pages > 65536 {
                         return Err(DecodeError::MemoryLimitExceeded(min_pages));
                     }
@@ -559,6 +595,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         min_pages,
                         max_pages,
                         mode,
+                        is_memory64,
                     });
                 }
             }
@@ -740,10 +777,10 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                     let mode = sr.read_u32_leb()?;
                     if mode == 0 {
                         let op = sr.read_u8()?;
-                        let offset = if op == 0x41 {
-                            sr.read_i64_leb()? as u32
-                        } else {
-                            return Err(DecodeError::InvalidTypeTag(op));
+                        let offset: u64 = match op {
+                            0x41 => (sr.read_i64_leb()? as u32) as u64,
+                            0x42 => sr.read_i64_leb()? as u64,
+                            _ => return Err(DecodeError::InvalidTypeTag(op)),
                         };
                         let end_op = sr.read_u8()?;
                         if end_op != 0x0B {
