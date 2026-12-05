@@ -683,7 +683,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                             stats.failed += 1;
                             if stats.failures.len() < 10 {
                                 stats.failures.push(format!(
-                                    "line {}: expected invalid/malformed "{}", but wasmparser accepted module",
+                                    "line {}: expected invalid/malformed \"{}\", but wasmparser accepted module",
                                     line + 1,
                                     message
                                 ));

@@ -703,7 +703,7 @@ impl<'a> T2Ctx<'a> {
 /// Recognize a canonical counted straight-line `f64` loop suitable for bit-exact 2x unrolling:
 /// `local.get $i; i32.const N (N>=2); i32.ge_u; br_if 1; <straight-line f64 body>; local.get $i; i32.const 1; i32.add; local.set $i; br 0; end`
 fn match_counted_f64_loop(body: &[u8], start_pos: usize) -> Option<(usize, u32, usize, usize, usize)> {
-    let mut r = BodyReader::new(&body[start_pos..]);
+    let mut r = T2Reader::new(&body[start_pos..]);
     if r.read_u8().ok()? != 0x20 { return None; }
     let i_rel = r.read_u32_leb().ok()? as usize;
     if r.read_u8().ok()? != 0x41 { return None; }
@@ -729,7 +729,7 @@ fn match_counted_f64_loop(body: &[u8], start_pos: usize) -> Option<(usize, u32, 
                 return None;
             }
             let latch_start = instr_starts[instr_starts.len() - 5];
-            let mut lr = BodyReader::new(&body[latch_start..off]);
+            let mut lr = T2Reader::new(&body[latch_start..off]);
             if lr.read_u8().ok()? != 0x20 || lr.read_u32_leb().ok()? as usize != i_rel { return None; }
             if lr.read_u8().ok()? != 0x41 || lr.read_i32_leb().ok()? != 1 { return None; }
             if lr.read_u8().ok()? != 0x6A { return None; } // i32.add
@@ -803,7 +803,7 @@ fn emit_t2_body(
                 // Matches: `local.get $i; i32.const N; i32.ge_u; br_if 1; <f64 body>; local.get $i; i32.const 1; i32.add; local.set $i; br 0; end`
                 if matches!(ctx.ctrl.last().map(|f| f.kind), Some(T2BlockKind::Block)) {
                     if let Some((i_rel, limit, body_start, body_end, after_end)) =
-                        match_counted_f64_loop(body, r.pos)
+                        match_counted_f64_loop(body_instrs, r.pos)
                     {
                         let i_abs = local_base + i_rel;
                         if let Some(ig) = ctx.local_gpr_opt(i_abs) {
@@ -812,7 +812,7 @@ fn emit_t2_body(
                             let tail_lbl = ctx.a.create_label();
                             ctx.clear_all_bounds();
                             ctx.checked_mem_len = ctx.min_mem_bytes;
-                            let inner_body = &body[body_start..body_end];
+                            let inner_body = &body_instrs[body_start..body_end];
                             // Fast 2x-unrolled loop: while i < N - 1 (exact IEEE-754 left-to-right order)
                             ctx.a.bind_label(unroll_lbl);
                             ctx.a.cmp_ri32(ig, (limit - 1) as i32);
