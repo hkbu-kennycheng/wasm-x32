@@ -787,6 +787,12 @@ impl Assembler {
         self.emit_modrm(0b11, 2, r.enc());
     }
 
+    pub fn jmp_reg(&mut self, r: Gpr) {
+        self.emit_rex(false, false, false, r.hi());
+        self.emit_u8(0xFF);
+        self.emit_modrm(0b11, 4, r.enc());
+    }
+
     // --- SSE4.2 / v128 SIMD instructions ---
 
     /// Load 16-byte constant from function-local RIP-relative constant pool (`movdqa xmm, [rip + disp32]`).

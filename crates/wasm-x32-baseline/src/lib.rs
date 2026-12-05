@@ -1077,16 +1077,21 @@ pub fn compile_function(
                     a.mov_rm64(Gpr::R11, Gpr::R12, VMContext::OFF_FUNC_REFS_PTR);
                     a.mov_rm64(Gpr::R11, Gpr::R11, (target_fn as i32) * 8);
                 }
-                a.call_reg(Gpr::R11);
-                if n > 2 {
+                if n <= 2 {
+                    a.mov_rm64(Gpr::Rbx, Gpr::Rbp, -8);
+                    a.mov_rr64(Gpr::Rsp, Gpr::Rbp);
+                    a.pop(Gpr::Rbp);
+                    a.jmp_reg(Gpr::R11);
+                } else {
+                    a.call_reg(Gpr::R11);
                     a.add_ri64(Gpr::Rsp, ((2 * n - 2) * 8) as i32);
+                    let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
+                    for &reg in &ret_regs[..callee_ty.results.len()] {
+                        a.push(reg);
+                    }
+                    let fn_frame = ctrl[0];
+                    emit_unwind_and_jmp(&mut a, &fn_frame);
                 }
-                let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
-                for &reg in &ret_regs[..callee_ty.results.len()] {
-                    a.push(reg);
-                }
-                let fn_frame = ctrl[0];
-                emit_unwind_and_jmp(&mut a, &fn_frame);
                 unreachable_code = true;
             }
             0x0E => {
@@ -1208,16 +1213,21 @@ pub fn compile_function(
                         a.push(Gpr::Rax);
                     }
                 }
-                a.call_reg(Gpr::R10);
-                if n > 2 {
+                if n <= 2 {
+                    a.mov_rm64(Gpr::Rbx, Gpr::Rbp, -8);
+                    a.mov_rr64(Gpr::Rsp, Gpr::Rbp);
+                    a.pop(Gpr::Rbp);
+                    a.jmp_reg(Gpr::R10);
+                } else {
+                    a.call_reg(Gpr::R10);
                     a.add_ri64(Gpr::Rsp, ((2 * n - 2) * 8) as i32);
+                    let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
+                    for &reg in &ret_regs[..callee_ty.results.len()] {
+                        a.push(reg);
+                    }
+                    let fn_frame = ctrl[0];
+                    emit_unwind_and_jmp(&mut a, &fn_frame);
                 }
-                let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
-                for &reg in &ret_regs[..callee_ty.results.len()] {
-                    a.push(reg);
-                }
-                let fn_frame = ctrl[0];
-                emit_unwind_and_jmp(&mut a, &fn_frame);
                 unreachable_code = true;
             }
             0x1A => {
