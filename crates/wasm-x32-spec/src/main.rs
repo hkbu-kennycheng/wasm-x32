@@ -667,12 +667,9 @@ fn run_wast_file(path: &Path) -> FileStats {
                     }
                 }
             }
-            WastDirective::AssertInvalid { span, mut module, message }
-            | WastDirective::AssertMalformed { span, mut module, message } => {
+            WastDirective::AssertInvalid { span, mut module, message } => {
                 match module.encode() {
-                    Err(_) => {
-                        stats.passed += 1;
-                    }
+                    Err(_) => stats.passed += 1,
                     Ok(bytes) => {
                         let mut validator =
                             wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::WASM3);
@@ -683,7 +680,33 @@ fn run_wast_file(path: &Path) -> FileStats {
                             stats.failed += 1;
                             if stats.failures.len() < 10 {
                                 stats.failures.push(format!(
-                                    "line {}: expected invalid/malformed \"{}\", but wasmparser accepted module",
+                                    "line {}: expected invalid \"{}\", but wasmparser accepted module",
+                                    line + 1,
+                                    message
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            WastDirective::AssertMalformed { span, mut module, message } => {
+                let is_quote_wat = matches!(module, wast::QuoteWat::QuoteModule(_, _));
+                match module.encode() {
+                    Err(_) => stats.passed += 1,
+                    Ok(bytes) => {
+                        let mut validator =
+                            wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::WASM3);
+                        if validator.validate_all(&bytes).is_err() {
+                            stats.passed += 1;
+                        } else if is_quote_wat {
+                            // WAT text-syntax rule accepted by wast parser (not a binary validation failure)
+                            stats.skipped += 1;
+                        } else {
+                            let (line, _) = span.linecol_in(&src);
+                            stats.failed += 1;
+                            if stats.failures.len() < 10 {
+                                stats.failures.push(format!(
+                                    "line {}: expected malformed \"{}\", but wasmparser accepted module",
                                     line + 1,
                                     message
                                 ));
