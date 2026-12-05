@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use wasm_x32_baseline::{compile_function, CompileOptions, CompiledFunction};
 use wasm_x32_frontend::{parse_module, ExportKind, FuncIdx, ModuleInfo, ValType};
-use wasm_x32_runtime::{invoke_jit_args, LinearMemory, VMContext};
+use wasm_x32_runtime::{invoke_jit_args, LinearMemory, RuntimeTables, VMContext};
 use wasm_x32_simdutf::SimdUtfHelperTable;
 use wast::core::{NanPattern, WastArgCore, WastRetCore};
 use wast::parser::{self, ParseBuffer};
@@ -19,6 +19,7 @@ struct SpecInstance {
     exports: HashMap<String, FuncIdx>,
     compiled: HashMap<u32, Result<CompiledFunction, String>>,
     _func_refs: Vec<usize>,
+    _tables: Box<RuntimeTables>,
     _memory: Option<Box<LinearMemory>>,
     _data_segs: Box<Vec<Vec<u8>>>,
     _globals: Vec<i64>,
@@ -90,12 +91,44 @@ impl SpecInstance {
             }
             compiled.insert(fi, res);
         }
+        let mut tables_vec: Vec<Vec<u32>> = module
+            .tables
+            .iter()
+            .map(|t| vec![u32::MAX; t.min as usize])
+            .collect();
+        for es in &module.elem_segments {
+            if !es.is_passive {
+                let Some(tbl) = tables_vec.get_mut(es.table_idx as usize) else {
+                    return Err("active elem segment table out of bounds".into());
+                };
+                let start = es.offset as usize;
+                if start.saturating_add(es.func_indices.len()) > tbl.len() {
+                    return Err("active elem segment out of bounds".into());
+                }
+                for (i, &fi) in es.func_indices.iter().enumerate() {
+                    tbl[start + i] = fi;
+                }
+            }
+        }
+        let mut func_type_hashes = vec![0u64; total_funcs];
+        for fi in 0..total_funcs {
+            if let Some(ft) = module.func_type_of(FuncIdx(fi as u32)) {
+                func_type_hashes[fi] = ft.canonical_hash();
+            }
+        }
+        let mut rt_tables = Box::new(RuntimeTables {
+            tables: tables_vec,
+            func_type_hashes,
+            func_refs: if func_refs.is_empty() { core::ptr::null() } else { func_refs.as_ptr() },
+            num_funcs: total_funcs,
+        });
         let simdutf = Box::new(SimdUtfHelperTable::resolve());
         let mut vmctx = VMContext::new(memory.as_deref(), globals_ptr, &*simdutf);
         if let Some(ref mut mem) = memory {
             vmctx.memories_ptr = (&mut **mem) as *mut LinearMemory as usize;
         }
         vmctx.host_helpers_ptr = (&mut *data_segs) as *mut Vec<Vec<u8>> as usize;
+        vmctx.tables_ptr = (&mut *rt_tables) as *mut RuntimeTables as usize;
         if !func_refs.is_empty() {
             vmctx.func_refs_ptr = func_refs.as_ptr() as usize;
         }
@@ -105,6 +138,7 @@ impl SpecInstance {
             exports,
             compiled,
             _func_refs: func_refs,
+            _tables: rt_tables,
             _memory: memory,
             _data_segs: data_segs,
             _globals: globals,
@@ -115,7 +149,7 @@ impl SpecInstance {
     }
 
     fn has_mutable_state(&self) -> bool {
-        self._memory.is_some() || self.module.globals.iter().any(|g| g.mutable)
+        self._memory.is_some() || self.module.globals.iter().any(|g| g.mutable) || !self.module.tables.is_empty()
     }
 
     fn all_callees_ready(&self, root: u32) -> bool {
@@ -129,6 +163,17 @@ impl SpecInstance {
                 Some(Ok(cf)) => {
                     for &c in &cf.callees {
                         stack.push(c);
+                    }
+                    for &th in &cf.indirect_type_hashes {
+                        for tbl in &self._tables.tables {
+                            for &tfi in tbl {
+                                if tfi != u32::MAX
+                                    && self._tables.func_type_hashes.get(tfi as usize).copied() == Some(th)
+                                {
+                                    stack.push(tfi);
+                                }
+                            }
+                        }
                     }
                 }
                 _ => return false,

@@ -1163,6 +1163,46 @@ pub extern "C" fn wasm_x32_data_drop(vmctx: *mut VMContext, seg_idx: u32) {
     }
 }
 
+
+pub struct RuntimeTables {
+    pub tables: Vec<Vec<u32>>,
+    pub func_type_hashes: Vec<u64>,
+    pub func_refs: *const usize,
+    pub num_funcs: usize,
+}
+
+pub extern "C" fn wasm_x32_resolve_call_indirect(
+    vmctx: *mut VMContext,
+    table_idx: u32,
+    expected_type_hash: u64,
+    elem_idx: u32,
+) -> usize {
+    if vmctx.is_null() {
+        return 0;
+    }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 {
+        return 0;
+    }
+    let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
+    let Some(tbl) = rt.tables.get(table_idx as usize) else {
+        return 0;
+    };
+    let Some(&func_idx) = tbl.get(elem_idx as usize) else {
+        return 0;
+    };
+    if func_idx == u32::MAX || (func_idx as usize) >= rt.num_funcs {
+        return 0;
+    }
+    if rt.func_type_hashes.get(func_idx as usize).copied() != Some(expected_type_hash) {
+        return 0;
+    }
+    if rt.func_refs.is_null() {
+        return 0;
+    }
+    unsafe { *rt.func_refs.add(func_idx as usize) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

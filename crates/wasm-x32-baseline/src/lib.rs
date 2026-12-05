@@ -21,7 +21,7 @@
 
 use wasm_x32_asm::{Assembler, Cond, Gpr, Label, TrapCode, Xmm};
 use wasm_x32_frontend::{FuncIdx, ImportKind, ModuleInfo, ValType};
-use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_grow, wasm_x32_memory_init, ExecutableCode, VMContext};
+use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_resolve_call_indirect, ExecutableCode, VMContext};
 use wasm_x32_simdutf::x32_simdutf_validate_utf8;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -296,6 +296,7 @@ pub struct CompiledFunction {
     pub machine_code_len: usize,
     pub trap_count: usize,
     pub callees: Vec<u32>,
+    pub indirect_type_hashes: Vec<u64>,
 }
 
 struct BodyReader<'a> {
@@ -466,6 +467,7 @@ pub fn compile_function(
 
     let mut a = Assembler::new();
     let mut callees: Vec<u32> = Vec::new();
+    let mut indirect_type_hashes: Vec<u64> = Vec::new();
     let num_locals = locals.len();
     // Reserve [rbp - 8] for callee-saved rbx, then 8 bytes per scalar local (16-byte aligned frame).
     let frame_size = ((((num_locals + 1) * 8) + 15) & !15) as i32;
@@ -577,6 +579,8 @@ pub fn compile_function(
     let mut need_oob_stub = false;
     let trap_overflow = a.create_label();
     let mut need_overflow_stub = false;
+    let trap_indirect = a.create_label();
+    let mut need_indirect_stub = false;
     // Helper: 64-bit exact bounds check for [r11 (zero-extended) + offset .. + size] <= r15.
     // Returns effective disp32 (0 if offset > i32::MAX, having added offset into r11).
     let emit_mem_check = |a: &mut Assembler, offset: u32, size: u64, need_oob: &mut bool| -> i32 {
@@ -672,6 +676,7 @@ pub fn compile_function(
                     }
                 }
                 0x0C | 0x0D | 0x10 | 0x20..=0x24 | 0x3F | 0x40 => { let _ = r.read_u32_leb()?; }
+                0x11 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
                 0x0E => {
                     let count = r.read_u32_leb()?;
                     for _ in 0..=count { let _ = r.read_u32_leb()?; }
@@ -956,6 +961,57 @@ pub fn compile_function(
                 let def_tf = ctrl[def_idx];
                 emit_unwind_and_jmp(&mut a, &def_tf);
                 unreachable_code = true;
+            }
+            0x11 => {
+                let type_idx = r.read_u32_leb()?;
+                let table_idx = r.read_u32_leb()?;
+                let callee_ty = module
+                    .types
+                    .get(type_idx as usize)
+                    .ok_or_else(|| format!("invalid call_indirect type {}", type_idx))?;
+                if callee_ty.results.len() > 1
+                    || callee_ty.params.iter().any(|v| !matches!(v, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64))
+                    || callee_ty.results.iter().any(|v| !matches!(v, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64))
+                {
+                    return Err(format!("unsupported call_indirect signature type {}", type_idx));
+                }
+                let type_hash = callee_ty.canonical_hash();
+                indirect_type_hashes.push(type_hash);
+                a.pop(Gpr::Rcx); // elem_idx
+                a.mov_ri64(Gpr::Rdx, type_hash);
+                a.mov_ri32(Gpr::Rsi, table_idx as i32);
+                a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                a.call_external(wasm_x32_resolve_call_indirect as *const () as usize);
+                a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                a.xor_rr32(Gpr::R11, Gpr::R11);
+                a.cmp_rr64(Gpr::Rax, Gpr::R11);
+                a.jcc(Cond::E, trap_indirect);
+                need_indirect_stub = true;
+                a.mov_rr64(Gpr::R10, Gpr::Rax);
+                let n = callee_ty.params.len();
+                if n == 1 {
+                    a.pop(Gpr::Rdi);
+                } else if n == 2 {
+                    a.pop(Gpr::Rsi);
+                    a.pop(Gpr::Rdi);
+                } else if n > 2 {
+                    a.mov_rm64(Gpr::Rdi, Gpr::Rsp, ((n - 1) * 8) as i32);
+                    a.mov_rm64(Gpr::Rsi, Gpr::Rsp, ((n - 2) * 8) as i32);
+                    for j in 0..(n - 2) {
+                        a.mov_rm64(Gpr::Rax, Gpr::Rsp, (2 * j * 8) as i32);
+                        a.push(Gpr::Rax);
+                    }
+                }
+                a.call_reg(Gpr::R10);
+                if n > 2 {
+                    a.add_ri64(Gpr::Rsp, ((2 * n - 2) * 8) as i32);
+                }
+                if !callee_ty.results.is_empty() {
+                    a.push(Gpr::Rax);
+                }
+                stack_height = stack_height.saturating_sub(n + 1) + callee_ty.results.len();
             }
             0x1A => {
                 // drop
@@ -2020,6 +2076,10 @@ pub fn compile_function(
         a.bind_label(trap_overflow);
         a.ud2(TrapCode::IntOverflow);
     }
+    if need_indirect_stub {
+        a.bind_label(trap_indirect);
+        a.ud2(TrapCode::Unreachable);
+    }
 
     a.finalize();
     let machine_code_len = a.code.len();
@@ -2030,6 +2090,7 @@ pub fn compile_function(
         machine_code_len,
         trap_count,
         callees,
+        indirect_type_hashes,
     })
 }
 

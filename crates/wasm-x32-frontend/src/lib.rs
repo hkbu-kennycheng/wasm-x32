@@ -62,6 +62,35 @@ pub struct FuncType {
     pub results: Vec<ValType>,
 }
 
+impl FuncType {
+    pub fn canonical_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, b: u8| {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        };
+        let vt_tag = |v: ValType| -> u8 {
+            match v {
+                ValType::I32 => 1,
+                ValType::I64 => 2,
+                ValType::F32 => 3,
+                ValType::F64 => 4,
+                ValType::V128 => 5,
+                ValType::FuncRef => 6,
+                ValType::ExternRef => 7,
+            }
+        };
+        for &p in &self.params {
+            mix(&mut h, vt_tag(p));
+        }
+        mix(&mut h, 0xFF);
+        for &r in &self.results {
+            mix(&mut h, vt_tag(r));
+        }
+        h
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryGuardMode {
     /// Default x32 mode: explicit bounds check + 64 KiB trailing PROT_NONE micro-guard.
@@ -113,6 +142,21 @@ pub struct ExportDecl {
     pub kind: ExportKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TablePlan {
+    pub min: u32,
+    pub max: Option<u32>,
+    pub elem_type: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct ElemSegment {
+    pub table_idx: u32,
+    pub offset: u32,
+    pub func_indices: Vec<u32>,
+    pub is_passive: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct DataSegment {
     pub mem_idx: MemIdx,
@@ -128,11 +172,13 @@ pub struct ModuleInfo {
     pub imports: Vec<ImportDecl>,
     pub num_imported_funcs: u32,
     pub func_types: Vec<TypeIdx>,
+    pub tables: Vec<TablePlan>,
     pub memories: Vec<MemoryPlan>,
     pub globals: Vec<GlobalDecl>,
     pub exports: Vec<ExportDecl>,
     pub start_func: Option<FuncIdx>,
     pub bodies: Vec<BodySpan>,
+    pub elem_segments: Vec<ElemSegment>,
     pub data_segments: Vec<DataSegment>,
     pub name_arena: Vec<u8>,
     pub any_simd128: bool,
@@ -379,11 +425,13 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
         imports: Vec::new(),
         num_imported_funcs: 0,
         func_types: Vec::new(),
+        tables: Vec::new(),
         memories: Vec::new(),
         globals: Vec::new(),
         exports: Vec::new(),
         start_func: None,
         bodies: Vec::new(),
+        elem_segments: Vec::new(),
         data_segments: Vec::new(),
         name_arena: Vec::new(),
         any_simd128: false,
@@ -485,7 +533,13 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                 }
             }
             4 => {
-                // Table section (skip)
+                // Table section
+                let count = sr.read_u32_leb()?;
+                for _ in 0..count {
+                    let elem_type = sr.read_u8()?;
+                    let (min, max) = sr.read_limits()?;
+                    info.tables.push(TablePlan { min, max, elem_type });
+                }
             }
             5 => {
                 // Memory section
@@ -558,8 +612,64 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
             8 => {
                 info.start_func = Some(FuncIdx(sr.read_u32_leb()?));
             }
-            9 | 12 => {
-                // Element / DataCount sections (accepted)
+            9 => {
+                // Element section
+                let count = sr.read_u32_leb()?;
+                for _ in 0..count {
+                    let flags = sr.read_u32_leb()?;
+                    match flags {
+                        0 => {
+                            let op = sr.read_u8()?;
+                            if op != 0x41 { return Err(DecodeError::InvalidTypeTag(op)); }
+                            let offset = sr.read_i64_leb()? as u32;
+                            let end_op = sr.read_u8()?;
+                            if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
+                            let n = sr.read_u32_leb()?;
+                            let mut funcs = Vec::with_capacity(n as usize);
+                            for _ in 0..n { funcs.push(sr.read_u32_leb()?); }
+                            info.elem_segments.push(ElemSegment {
+                                table_idx: 0,
+                                offset,
+                                func_indices: funcs,
+                                is_passive: false,
+                            });
+                        }
+                        1 | 3 => {
+                            let _kind = sr.read_u8()?;
+                            let n = sr.read_u32_leb()?;
+                            let mut funcs = Vec::with_capacity(n as usize);
+                            for _ in 0..n { funcs.push(sr.read_u32_leb()?); }
+                            info.elem_segments.push(ElemSegment {
+                                table_idx: 0,
+                                offset: 0,
+                                func_indices: funcs,
+                                is_passive: true,
+                            });
+                        }
+                        2 => {
+                            let table_idx = sr.read_u32_leb()?;
+                            let op = sr.read_u8()?;
+                            if op != 0x41 { return Err(DecodeError::InvalidTypeTag(op)); }
+                            let offset = sr.read_i64_leb()? as u32;
+                            let end_op = sr.read_u8()?;
+                            if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
+                            let _kind = sr.read_u8()?;
+                            let n = sr.read_u32_leb()?;
+                            let mut funcs = Vec::with_capacity(n as usize);
+                            for _ in 0..n { funcs.push(sr.read_u32_leb()?); }
+                            info.elem_segments.push(ElemSegment {
+                                table_idx,
+                                offset,
+                                func_indices: funcs,
+                                is_passive: false,
+                            });
+                        }
+                        other => return Err(DecodeError::InvalidLimitsFlag(other as u8)),
+                    }
+                }
+            }
+            12 => {
+                // DataCount section (accepted)
             }
             10 => {
                 // Code section: record zero-copy BodySpan slices into `wasm`

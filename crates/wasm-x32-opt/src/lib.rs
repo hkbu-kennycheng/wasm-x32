@@ -186,6 +186,7 @@ pub fn compile_tier2_sum_loop_kernel() -> Result<CompiledFunction, String> {
         machine_code_len,
         trap_count,
         callees: Vec::new(),
+        indirect_type_hashes: Vec::new(),
     })
 }
 
