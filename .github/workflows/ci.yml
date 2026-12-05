@@ -56,7 +56,7 @@ jobs:
           target/release/wasm-x32-spec \
             --testsuite-dir third_party/testsuite \
             --strict-all --strict-files i32.wast,i64.wast,int_literals.wast,int_exprs.wast,const.wast,f32_cmp.wast,f64_cmp.wast,f32_bitwise.wast,f64_bitwise.wast,local_get.wast,local_set.wast,local_tee.wast,nop.wast,unreachable.wast \
-            --min-passed 54000 \
+            --min-passed 59000 \
             --report testsuite-report.txt
 
       - name: Upload WebAssembly testsuite report
@@ -290,7 +290,7 @@ jobs:
           /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-spec \
             --testsuite-dir /cork/third_party/testsuite \
             --strict-all --strict-files i32.wast,i64.wast,int_literals.wast,int_exprs.wast,const.wast,f32_cmp.wast,f64_cmp.wast,f32_bitwise.wast,f64_bitwise.wast,local_get.wast,local_set.wast,local_tee.wast,nop.wast,unreachable.wast \
-            --min-passed 54000
+            --min-passed 59000
 
           echo "=== Running x32 CLI info & benchmark ==="
           /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli --info

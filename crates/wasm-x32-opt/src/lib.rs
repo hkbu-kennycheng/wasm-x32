@@ -700,6 +700,72 @@ impl<'a> T2Ctx<'a> {
     }
 }
 
+/// Recognize a canonical counted straight-line `f64` loop suitable for bit-exact 2x unrolling:
+/// `local.get $i; i32.const N (N>=2); i32.ge_u; br_if 1; <straight-line f64 body>; local.get $i; i32.const 1; i32.add; local.set $i; br 0; end`
+fn match_counted_f64_loop(body: &[u8], start_pos: usize) -> Option<(usize, u32, usize, usize, usize)> {
+    let mut r = BodyReader::new(&body[start_pos..]);
+    if r.read_u8().ok()? != 0x20 { return None; }
+    let i_rel = r.read_u32_leb().ok()? as usize;
+    if r.read_u8().ok()? != 0x41 { return None; }
+    let limit_i32 = r.read_i32_leb().ok()?;
+    if limit_i32 < 2 { return None; }
+    let limit = limit_i32 as u32;
+    if r.read_u8().ok()? != 0x4F { return None; } // i32.ge_u
+    if r.read_u8().ok()? != 0x0D { return None; } // br_if
+    if r.read_u32_leb().ok()? != 1 { return None; }
+    let body_start = start_pos + r.pos;
+
+    // Scan straight-line ops until `0x0B` (end of loop), tracking instruction start offsets
+    let mut has_f64 = false;
+    let mut i_writes = 0usize;
+    let mut br_count = 0usize;
+    let mut instr_starts: Vec<usize> = Vec::new();
+    while r.remaining() > 0 {
+        let off = start_pos + r.pos;
+        let op = r.read_u8().ok()?;
+        if op == 0x0B {
+            // Check suffix: [local.get i, i32.const 1, i32.add, local.set i, br 0]
+            if instr_starts.len() < 6 || !has_f64 || i_writes != 1 || br_count != 1 {
+                return None;
+            }
+            let latch_start = instr_starts[instr_starts.len() - 5];
+            let mut lr = BodyReader::new(&body[latch_start..off]);
+            if lr.read_u8().ok()? != 0x20 || lr.read_u32_leb().ok()? as usize != i_rel { return None; }
+            if lr.read_u8().ok()? != 0x41 || lr.read_i32_leb().ok()? != 1 { return None; }
+            if lr.read_u8().ok()? != 0x6A { return None; } // i32.add
+            if lr.read_u8().ok()? != 0x21 || lr.read_u32_leb().ok()? as usize != i_rel { return None; }
+            if lr.read_u8().ok()? != 0x0C || lr.read_u32_leb().ok()? != 0 { return None; }
+            if lr.remaining() != 0 { return None; }
+            return Some((i_rel, limit, body_start, latch_start, start_pos + r.pos));
+        }
+        instr_starts.push(off);
+        match op {
+            // Reject nested control flow, calls, memory ops, or SIMD inside f64 unroll body
+            0x00..=0x0B | 0x0E..=0x13 | 0x28..=0x40 | 0xFC | 0xFD => return None,
+            0x0C | 0x0D => {
+                br_count += 1;
+                let _ = r.read_u32_leb().ok()?;
+            }
+            0x20 => { let _ = r.read_u32_leb().ok()?; }
+            0x21 | 0x22 => {
+                let idx = r.read_u32_leb().ok()? as usize;
+                // Allow setting $i only if it's in the latch (validated above); reject earlier writes to $i
+                if idx == i_rel {
+                    i_writes += 1;
+                }
+            }
+            0x41 => { let _ = r.read_i32_leb().ok()?; }
+            0x42 => { let _ = r.read_i64_leb().ok()?; }
+            0x43 => { let _ = r.read_bytes(4).ok()?; }
+            0x44 => { let _ = r.read_bytes(8).ok()?; has_f64 = true; }
+            0x99..=0xA6 | 0xB7..=0xBC => { has_f64 = true; }
+            0x1A | 0x1B | 0x45..=0x98 | 0xA7..=0xB6 => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn emit_t2_body(
     ctx: &mut T2Ctx,
     body_instrs: &[u8],
@@ -732,6 +798,42 @@ fn emit_t2_body(
             0x03 => {
                 if r.read_u8()? != 0x40 {
                     return Err("non-empty loop".into());
+                }
+                // Tier-2 2x Loop Unrolling for counted straight-line f64 loops:
+                // Matches: `local.get $i; i32.const N; i32.ge_u; br_if 1; <f64 body>; local.get $i; i32.const 1; i32.add; local.set $i; br 0; end`
+                if matches!(ctx.ctrl.last().map(|f| f.kind), Some(T2BlockKind::Block)) {
+                    if let Some((i_rel, limit, body_start, body_end, after_end)) =
+                        match_counted_f64_loop(body, r.pos)
+                    {
+                        let i_abs = local_base + i_rel;
+                        if let Some(ig) = ctx.local_gpr_opt(i_abs) {
+                            let block_exit = ctx.ctrl.last().unwrap().end_label;
+                            let unroll_lbl = ctx.a.create_label();
+                            let tail_lbl = ctx.a.create_label();
+                            ctx.clear_all_bounds();
+                            ctx.checked_mem_len = ctx.min_mem_bytes;
+                            let inner_body = &body[body_start..body_end];
+                            // Fast 2x-unrolled loop: while i < N - 1 (exact IEEE-754 left-to-right order)
+                            ctx.a.bind_label(unroll_lbl);
+                            ctx.a.cmp_ri32(ig, (limit - 1) as i32);
+                            ctx.a.jcc(Cond::Ae, tail_lbl);
+                            emit_t2_body(ctx, inner_body, local_base, inline_depth, active_funcs)?;
+                            ctx.a.add_ri32(ig, 1);
+                            emit_t2_body(ctx, inner_body, local_base, inline_depth, active_funcs)?;
+                            ctx.a.add_ri32(ig, 1);
+                            ctx.a.jmp(unroll_lbl);
+                            // Scalar remainder loop: while i < N
+                            ctx.a.bind_label(tail_lbl);
+                            ctx.a.cmp_ri32(ig, limit as i32);
+                            ctx.a.jcc(Cond::Ae, block_exit);
+                            emit_t2_body(ctx, inner_body, local_base, inline_depth, active_funcs)?;
+                            ctx.a.add_ri32(ig, 1);
+                            ctx.a.jmp(tail_lbl);
+                            ctx.clear_all_bounds();
+                            r.pos = after_end;
+                            continue;
+                        }
+                    }
                 }
                 ctx.clear_all_bounds();
                 ctx.checked_mem_len = ctx.min_mem_bytes;
@@ -2445,6 +2547,82 @@ fn emit_t2_body(
                         let imm: [u8; 16] = r.read_bytes(16)?.try_into().unwrap();
                         ctx.simd_stack.push(SimdVal::Const(imm));
                     }
+                    17 => {
+                        // i32x4.splat
+                        let v = ctx.vstack.pop().ok_or("splat underflow")?;
+                        if let VVal::ConstI32(c) = v {
+                            let b = c.to_le_bytes();
+                            let mut out = [0u8; 16];
+                            for lane in 0..4 {
+                                out[lane * 4..lane * 4 + 4].copy_from_slice(&b);
+                            }
+                            ctx.simd_stack.push(SimdVal::Const(out));
+                        } else {
+                            if ctx.xmm_depth >= 6 {
+                                return Err("xmm overflow".into());
+                            }
+                            let g = match v {
+                                VVal::GprI32(g, _) => g,
+                                VVal::LocalI32(l) if ctx.local_gpr_opt(l).is_some() => ctx.local_gpr_opt(l).unwrap(),
+                                _ => {
+                                    ctx.materialize_i32(v, Gpr::R11)?;
+                                    Gpr::R11
+                                }
+                            };
+                            let d = xreg(ctx.xmm_depth);
+                            ctx.a.movd_xmm_gpr(d, g);
+                            ctx.a.pshufd(d, d, 0x00);
+                            ctx.xmm_depth += 1;
+                            ctx.simd_stack.push(SimdVal::Xmm(d));
+                        }
+                    }
+                    78 | 80 | 81 => {
+                        // v128.and (78), v128.or (80), v128.xor (81)
+                        let rhs = ctx.simd_stack.pop().ok_or("simd underflow")?;
+                        let lhs = ctx.simd_stack.pop().ok_or("simd underflow")?;
+                        if let (SimdVal::Const(a), SimdVal::Const(b)) = (lhs, rhs) {
+                            let mut out = [0u8; 16];
+                            for k in 0..16 {
+                                out[k] = match simd_op {
+                                    78 => a[k] & b[k],
+                                    80 => a[k] | b[k],
+                                    81 => a[k] ^ b[k],
+                                    _ => unreachable!(),
+                                };
+                            }
+                            ctx.simd_stack.push(SimdVal::Const(out));
+                        } else {
+                            let lx = match lhs {
+                                SimdVal::Xmm(x) => x,
+                                SimdVal::Const(imm) => {
+                                    if ctx.xmm_depth >= 6 { return Err("xmm overflow".into()); }
+                                    let d = xreg(ctx.xmm_depth);
+                                    ctx.a.movdqa_const(d, imm);
+                                    ctx.xmm_depth += 1;
+                                    d
+                                }
+                            };
+                            let (rx, dec_rhs) = match rhs {
+                                SimdVal::Xmm(x) => (x, true),
+                                SimdVal::Const(imm) => {
+                                    if ctx.xmm_depth >= 6 { return Err("xmm overflow".into()); }
+                                    let d = xreg(ctx.xmm_depth);
+                                    ctx.a.movdqa_const(d, imm);
+                                    (d, false)
+                                }
+                            };
+                            match simd_op {
+                                78 => ctx.a.pand(lx, rx),
+                                80 => ctx.a.por(lx, rx),
+                                81 => ctx.a.pxor(lx, rx),
+                                _ => unreachable!(),
+                            }
+                            if dec_rhs {
+                                ctx.xmm_depth -= 1;
+                            }
+                            ctx.simd_stack.push(SimdVal::Xmm(lx));
+                        }
+                    }
                     174 | 177 | 181 | 228 | 230 => {
                         let rhs = ctx.simd_stack.pop().ok_or("simd underflow")?;
                         let lhs = ctx.simd_stack.pop().ok_or("simd underflow")?;
@@ -2518,17 +2696,21 @@ fn emit_t2_body(
                     }
                     27 => {
                         let lane = r.read_u8()?;
-                        if lane != 0 {
+                        if lane > 3 {
                             return Err("lane".into());
                         }
                         let sv = ctx.simd_stack.pop().ok_or("simd underflow")?;
                         match sv {
                             SimdVal::Const(imm) => {
-                                let v = i32::from_le_bytes(imm[0..4].try_into().unwrap());
+                                let off = (lane as usize) * 4;
+                                let v = i32::from_le_bytes(imm[off..off + 4].try_into().unwrap());
                                 ctx.vstack.push(VVal::ConstI32(v));
                             }
                             SimdVal::Xmm(x) => {
                                 ctx.xmm_depth -= 1;
+                                if lane != 0 {
+                                    ctx.a.pshufd(x, x, lane);
+                                }
                                 let dst = ctx.alloc_gpr(&[])?;
                                 ctx.a.movd_gpr_xmm(dst, x);
                                 ctx.vstack.push(VVal::GprI32(dst, None));
