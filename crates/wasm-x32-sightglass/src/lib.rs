@@ -550,17 +550,24 @@ mod tests {
                 let bytes = std::fs::read(&p).unwrap();
                 let m = parse_module(&bytes).unwrap_or_else(|e| panic!("parse {:?}: {}", p, e));
                 let entry_fn = find_entry_func(&m).unwrap();
-                let cf = compile_tier1(&bytes, &m, entry_fn, CompileOptions { poison_upper_bits: true })
-                    .unwrap_or_else(|e| panic!("compile {:?}: {}", p, e));
-                let mem = m.memories.first().map(|mp| LinearMemory::new(mp.min_pages, mp.max_pages).unwrap());
-                let tbl = SimdUtfHelperTable::resolve();
-                let mut vmctx = VMContext::new(mem.as_ref(), core::ptr::null_mut(), &tbl);
-                let val = unsafe { invoke_jit_i64(cf.code.entry_ptr(), &mut vmctx, 0, 0) }
-                    .unwrap_or_else(|t| panic!("exec {:?}: {:?}", p, t));
                 let exp_path = p.with_extension("stdout.expected");
-                if exp_path.exists() {
-                    let expected = std::fs::read_to_string(&exp_path).unwrap();
-                    assert_eq!(format!("result={}", val as i32), expected.trim(), "mismatch for {:?}", p);
+                let expected = if exp_path.exists() {
+                    Some(std::fs::read_to_string(&exp_path).unwrap())
+                } else {
+                    None
+                };
+                for (tier_name, cf) in [
+                    ("tier1-poison", compile_tier1(&bytes, &m, entry_fn, CompileOptions { poison_upper_bits: true }).unwrap_or_else(|e| panic!("compile t1 {:?}: {}", p, e))),
+                    ("tier2", compile_function_tier2(&bytes, &m, entry_fn, CompileOptions::default()).unwrap_or_else(|e| panic!("compile t2 {:?}: {}", p, e))),
+                ] {
+                    let mem = m.memories.first().map(|mp| LinearMemory::new(mp.min_pages, mp.max_pages).unwrap());
+                    let tbl = SimdUtfHelperTable::resolve();
+                    let mut vmctx = VMContext::new(mem.as_ref(), core::ptr::null_mut(), &tbl);
+                    let val = unsafe { invoke_jit_i64(cf.code.entry_ptr(), &mut vmctx, 0, 0) }
+                        .unwrap_or_else(|t| panic!("exec {} {:?}: {:?}", tier_name, p, t));
+                    if let Some(ref exp) = expected {
+                        assert_eq!(format!("result={}", val as i32), exp.trim(), "{} mismatch for {:?}", tier_name, p);
+                    }
                 }
             }
         }

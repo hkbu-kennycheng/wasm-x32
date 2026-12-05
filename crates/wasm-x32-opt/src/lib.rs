@@ -193,8 +193,13 @@ pub fn compile_tier2_sum_loop_kernel() -> Result<CompiledFunction, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Tier-2 Register-Allocated Optimizing JIT (pinned callee-saved locals +
-// constant folding + fused cmp/br_if + in-place local ALU + inline SSE SIMD)
+// Tier-2 Register-Allocated Optimizing JIT:
+// - Pinned callee-saved GPR locals (`r13`, `rbx`) for `i32`
+// - XMM-resident pinned locals (`xmm6`, `xmm7`) for `f64` (backed up in `r13`/`rbx` across calls)
+// - Scratch GPR (`rax`, `rcx`, `rdx`, `r8`, `r9`, `r10`) & XMM (`xmm0`..`xmm5`) operand stack
+// - Constant folding, fused `cmp`+`br_if`, in-place `local.set` ALU & `f64` updates
+// - Provable range tracking & Loop Bounds-Check Elimination (BCE) / hoisting
+// - Inline hardware SSE2/SSE4.1 SIMD128 fast path
 // ---------------------------------------------------------------------------
 
 struct T2Reader<'a> {
@@ -276,8 +281,14 @@ struct T2Frame {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VVal {
     ConstI32(i32),
-    Local(u32),
-    Stack,
+    LocalI32(u32),
+    /// Zero-extended 32-bit value live in a scratch GPR, with optional proven unsigned upper bound.
+    GprI32(Gpr, Option<u64>),
+    ConstF64(u64),
+    /// Pinned `f64` local resident in `Xmm6` (idx=0) or `Xmm7` (idx=1).
+    LocalF64(u32),
+    /// Live `f64` intermediate resident in `Xmm0`..`Xmm5`.
+    XmmF64(Xmm),
 }
 
 fn local_gpr(idx: u32) -> Gpr {
@@ -286,6 +297,85 @@ fn local_gpr(idx: u32) -> Gpr {
         1 => Gpr::Rbx,
         _ => unreachable!(),
     }
+}
+
+fn local_xmm(idx: u32) -> Xmm {
+    match idx {
+        0 => Xmm::Xmm6,
+        1 => Xmm::Xmm7,
+        _ => unreachable!(),
+    }
+}
+
+fn alloc_gpr(vstack: &[VVal], avoid: &[Gpr]) -> Result<Gpr, String> {
+    const POOL: [Gpr; 6] = [Gpr::Rax, Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9, Gpr::R10];
+    for &r in &POOL {
+        if avoid.contains(&r) {
+            continue;
+        }
+        if !vstack.iter().any(|v| matches!(v, VVal::GprI32(g, _) if *g == r)) {
+            return Ok(r);
+        }
+    }
+    Err("tier2 scratch gpr exhausted".into())
+}
+
+fn alloc_xmm(vstack: &[VVal], xmm_simd_depth: u8, avoid: &[Xmm]) -> Result<Xmm, String> {
+    if xmm_simd_depth > 0 {
+        return Err("mixed simd and f64 xmm".into());
+    }
+    const POOL: [Xmm; 6] = [Xmm::Xmm0, Xmm::Xmm1, Xmm::Xmm2, Xmm::Xmm3, Xmm::Xmm4, Xmm::Xmm5];
+    for &r in &POOL {
+        if avoid.contains(&r) {
+            continue;
+        }
+        if !vstack.iter().any(|v| matches!(v, VVal::XmmF64(x) if *x == r)) {
+            return Ok(r);
+        }
+    }
+    Err("tier2 scratch xmm exhausted".into())
+}
+
+fn val_upper_bound(v: VVal, loop_local_bound: &[Option<u64>; 2]) -> Option<u64> {
+    match v {
+        VVal::ConstI32(c) => Some((c as u32) as u64),
+        VVal::LocalI32(idx) => loop_local_bound.get(idx as usize).copied().flatten(),
+        VVal::GprI32(_, b) => b,
+        _ => None,
+    }
+}
+
+fn materialize_i32(a: &mut Assembler, v: VVal, dst: Gpr) -> Result<(), String> {
+    match v {
+        VVal::ConstI32(c) => a.mov_ri32(dst, c),
+        VVal::LocalI32(idx) => a.mov_rr32(dst, local_gpr(idx)),
+        VVal::GprI32(g, _) => {
+            if g != dst {
+                a.mov_rr32(dst, g);
+            }
+        }
+        _ => return Err("expected i32 operand".into()),
+    }
+    Ok(())
+}
+
+fn materialize_f64(a: &mut Assembler, v: VVal, dst: Xmm) -> Result<(), String> {
+    match v {
+        VVal::ConstF64(bits) => a.sse_sd_const(0x10, dst, bits),
+        VVal::LocalF64(idx) => {
+            let src = local_xmm(idx);
+            if src != dst {
+                a.movsd_rr(dst, src);
+            }
+        }
+        VVal::XmmF64(x) => {
+            if x != dst {
+                a.movsd_rr(dst, x);
+            }
+        }
+        _ => return Err("expected f64 operand".into()),
+    }
+    Ok(())
 }
 
 fn try_compile_tier2_regalloc(
@@ -310,6 +400,11 @@ fn try_compile_tier2_regalloc(
         || ftype.results.iter().any(|v| !matches!(v, ValType::I32 | ValType::F64))
     {
         return Err("non-i32/f64 sig".into());
+    }
+
+    let is_mem64 = module.memories.first().map(|m| m.is_memory64).unwrap_or(false);
+    if is_mem64 {
+        return Err("memory64 uses tier1".into());
     }
 
     let body_bytes = &wasm[body_span.offset as usize..(body_span.offset + body_span.len) as usize];
@@ -349,23 +444,34 @@ fn try_compile_tier2_regalloc(
     }
 
     let mut a = Assembler::new();
-    // Prologue: save callee-saved rbp, rbx, r13 (rsp stays 16-byte aligned after 3 pushes + call rip = 32B!)
+    // Prologue: save callee-saved rbp, rbx, r13 (call pushed 8B + 3 pushes 24B = 32B -> 16-byte aligned!)
     a.push(Gpr::Rbp);
     a.mov_rr64(Gpr::Rbp, Gpr::Rsp);
     a.push(Gpr::Rbx);
     a.push(Gpr::R13);
-    // Align rsp to 16 bytes (call pushed 8B, push rbp/rbx/r13 pushed 24B -> 32B total = 16-byte aligned!)
 
-    // Initialize pinned locals: local 0 -> r13, local 1 -> rbx
-    if !ftype.params.is_empty() {
-        a.mov_rr64(Gpr::R13, Gpr::Rdi);
-    } else if !locals.is_empty() {
-        a.xor_rr32(Gpr::R13, Gpr::R13);
-    }
-    if ftype.params.len() >= 2 {
-        a.mov_rr64(Gpr::Rbx, Gpr::Rsi);
-    } else if locals.len() >= 2 {
-        a.xor_rr32(Gpr::Rbx, Gpr::Rbx);
+    // Initialize pinned locals:
+    // - ValType::I32 -> callee-saved GPR (0 => R13, 1 => Rbx)
+    // - ValType::F64 -> XMM register (0 => Xmm6, 1 => Xmm7), with shadow GPR (R13/Rbx) for call spilling
+    for (idx, &vt) in locals.iter().enumerate() {
+        let param_gpr = if idx == 0 { Gpr::Rdi } else { Gpr::Rsi };
+        match vt {
+            ValType::I32 => {
+                if idx < ftype.params.len() {
+                    a.mov_rr32(local_gpr(idx as u32), param_gpr);
+                } else {
+                    a.xor_rr32(local_gpr(idx as u32), local_gpr(idx as u32));
+                }
+            }
+            ValType::F64 => {
+                if idx < ftype.params.len() {
+                    a.movq_xmm_gpr(local_xmm(idx as u32), param_gpr);
+                } else {
+                    a.pxor(local_xmm(idx as u32), local_xmm(idx as u32));
+                }
+            }
+            _ => return Err("unsupported local type".into()),
+        }
     }
 
     let fn_start = a.create_label();
@@ -381,51 +487,86 @@ fn try_compile_tier2_regalloc(
     let mut vstack: Vec<VVal> = Vec::new();
     let mut xmm_depth: u8 = 0;
 
-    let materialize = |a: &mut Assembler, v: VVal, dst: Gpr| match v {
-        VVal::ConstI32(c) => a.mov_ri32(dst, c),
-        VVal::Local(idx) => a.mov_rr64(dst, local_gpr(idx)),
-        VVal::Stack => a.pop(dst),
-    };
-    let flush_local = |a: &mut Assembler, vstack: &mut Vec<VVal>, idx: u32| {
-        // Before mutating local `idx`, flush any lazy Local(idx) on vstack to hardware stack
-        if vstack.iter().any(|&v| v == VVal::Local(idx)) {
-            let saved: Vec<VVal> = vstack.drain(..).collect();
-            for v in saved {
-                match v {
-                    VVal::ConstI32(c) => { a.mov_ri32(Gpr::R11, c); a.push(Gpr::R11); }
-                    VVal::Local(i) => a.push(local_gpr(i)),
-                    VVal::Stack => {}
+    // Provable linear memory minimum length (Wasm memory can only grow, never shrink).
+    let min_mem_bytes: u64 = module
+        .memories
+        .first()
+        .map(|m| (m.min_pages as u64).saturating_mul(65536))
+        .unwrap_or(0);
+    let mut checked_mem_len: u64 = min_mem_bytes;
+    let mut loop_local_bound: [Option<u64>; 2] = [None, None];
+
+    // Before mutating local `idx`, materialize any pending lazy `LocalI32(idx)` / `LocalF64(idx)`
+    // on `vstack` into a fresh scratch register so we never touch the hardware stack.
+    let flush_local = |a: &mut Assembler,
+                       vstack: &mut Vec<VVal>,
+                       idx: u32,
+                       xmm_depth: u8,
+                       loop_local_bound: &[Option<u64>; 2]|
+     -> Result<(), String> {
+        for i in 0..vstack.len() {
+            match vstack[i] {
+                VVal::LocalI32(l) if l == idx => {
+                    let tmp = alloc_gpr(vstack, &[])?;
+                    a.mov_rr32(tmp, local_gpr(l));
+                    vstack[i] = VVal::GprI32(tmp, loop_local_bound.get(l as usize).copied().flatten());
                 }
-                vstack.push(VVal::Stack);
+                VVal::LocalF64(l) if l == idx => {
+                    let tmp = alloc_xmm(vstack, xmm_depth, &[])?;
+                    a.movsd_rr(tmp, local_xmm(l));
+                    vstack[i] = VVal::XmmF64(tmp);
+                }
+                _ => {}
             }
         }
+        Ok(())
     };
-    let is_mem64 = module.memories.first().map(|m| m.is_memory64).unwrap_or(false);
-    if is_mem64 {
-        return Err("memory64 uses tier1".into());
-    }
 
     while r.remaining() > 0 {
         let op = r.read_u8()?;
         match op {
             0x01 => {} // nop
             0x02 => {
-                if r.read_u8()? != 0x40 { return Err("non-empty block".into()); }
+                if r.read_u8()? != 0x40 {
+                    return Err("non-empty block".into());
+                }
+                if !vstack.is_empty() {
+                    return Err("non-empty vstack at block".into());
+                }
                 let s = a.create_label();
                 let e = a.create_label();
                 a.bind_label(s);
-                ctrl.push(T2Frame { kind: T2BlockKind::Block, start_label: s, end_label: e });
+                ctrl.push(T2Frame {
+                    kind: T2BlockKind::Block,
+                    start_label: s,
+                    end_label: e,
+                });
             }
             0x03 => {
-                if r.read_u8()? != 0x40 { return Err("non-empty loop".into()); }
+                if r.read_u8()? != 0x40 {
+                    return Err("non-empty loop".into());
+                }
+                if !vstack.is_empty() {
+                    return Err("non-empty vstack at loop".into());
+                }
+                loop_local_bound = [None, None];
+                checked_mem_len = min_mem_bytes;
                 let s = a.create_label();
                 let e = a.create_label();
                 a.bind_label(s);
-                ctrl.push(T2Frame { kind: T2BlockKind::Loop, start_label: s, end_label: e });
+                ctrl.push(T2Frame {
+                    kind: T2BlockKind::Loop,
+                    start_label: s,
+                    end_label: e,
+                });
             }
             0x0B => {
                 if let Some(f) = ctrl.pop() {
                     a.bind_label(f.end_label);
+                    if f.kind != T2BlockKind::Function {
+                        loop_local_bound = [None, None];
+                        checked_mem_len = min_mem_bytes;
+                    }
                 }
             }
             0x0C => {
@@ -435,6 +576,9 @@ fn try_compile_tier2_regalloc(
                     T2BlockKind::Loop => ctrl[idx].start_label,
                     _ => ctrl[idx].end_label,
                 };
+                if !vstack.is_empty() {
+                    return Err("non-empty vstack at br".into());
+                }
                 a.jmp(target);
             }
             0x0D => {
@@ -445,37 +589,85 @@ fn try_compile_tier2_regalloc(
                     _ => ctrl[idx].end_label,
                 };
                 let cond_v = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, cond_v, Gpr::Rax);
-                a.test_rr32(Gpr::Rax, Gpr::Rax);
+                match cond_v {
+                    VVal::LocalI32(l) => a.test_rr32(local_gpr(l), local_gpr(l)),
+                    VVal::GprI32(g, _) => a.test_rr32(g, g),
+                    _ => {
+                        materialize_i32(&mut a, cond_v, Gpr::R11)?;
+                        a.test_rr32(Gpr::R11, Gpr::R11);
+                    }
+                }
                 a.jcc(Cond::Ne, target);
             }
             0x10 => {
                 let target_fn = r.read_u32_leb()?;
-                if Some(target_fn) == bench_start_import {
-                    if a.used_vex { a.vzeroupper(); }
-                    a.call_external(bench_start_trampoline_ptr());
+                let hook_ptr = if Some(target_fn) == bench_start_import {
+                    bench_start_trampoline_ptr()
                 } else if Some(target_fn) == bench_end_import {
-                    if a.used_vex { a.vzeroupper(); }
-                    a.call_external(bench_end_trampoline_ptr());
+                    bench_end_trampoline_ptr()
                 } else {
                     return Err("call fallback".into());
+                };
+                if !vstack.is_empty() || xmm_depth > 0 {
+                    return Err("live regs across call".into());
+                }
+                // Preserve XMM-pinned f64 locals in their shadow callee-saved GPRs across the C call.
+                for (idx, &vt) in locals.iter().enumerate() {
+                    if vt == ValType::F64 {
+                        a.movq_gpr_xmm(local_gpr(idx as u32), local_xmm(idx as u32));
+                    }
+                }
+                if a.used_vex {
+                    a.vzeroupper();
+                }
+                a.call_external(hook_ptr);
+                for (idx, &vt) in locals.iter().enumerate() {
+                    if vt == ValType::F64 {
+                        a.movq_xmm_gpr(local_xmm(idx as u32), local_gpr(idx as u32));
+                    }
                 }
             }
             0x20 => {
                 let idx = r.read_u32_leb()?;
-                vstack.push(VVal::Local(idx));
+                match locals.get(idx as usize).copied() {
+                    Some(ValType::I32) => vstack.push(VVal::LocalI32(idx)),
+                    Some(ValType::F64) => vstack.push(VVal::LocalF64(idx)),
+                    _ => return Err("local.get oob".into()),
+                }
             }
             0x21 => {
                 let idx = r.read_u32_leb()?;
                 let v = vstack.pop().ok_or("underflow")?;
-                flush_local(&mut a, &mut vstack, idx);
-                let dst = local_gpr(idx);
-                match v {
-                    VVal::ConstI32(c) => a.mov_ri32(dst, c),
-                    VVal::Local(src) if src == idx => {}
-                    VVal::Local(src) => a.mov_rr64(dst, local_gpr(src)),
-                    VVal::Stack => a.pop(dst),
+                flush_local(&mut a, &mut vstack, idx, xmm_depth, &loop_local_bound)?;
+                match locals.get(idx as usize).copied() {
+                    Some(ValType::I32) => {
+                        loop_local_bound[idx as usize] = val_upper_bound(v, &loop_local_bound);
+                        let dst = local_gpr(idx);
+                        match v {
+                            VVal::ConstI32(c) => a.mov_ri32(dst, c),
+                            VVal::LocalI32(src) if src == idx => {}
+                            VVal::LocalI32(src) => a.mov_rr32(dst, local_gpr(src)),
+                            VVal::GprI32(g, _) => a.mov_rr32(dst, g),
+                            _ => return Err("type mismatch i32 local.set".into()),
+                        }
+                    }
+                    Some(ValType::F64) => {
+                        let dst = local_xmm(idx);
+                        materialize_f64(&mut a, v, dst)?;
+                    }
+                    _ => return Err("local.set oob".into()),
                 }
+            }
+            // memory.size
+            0x3F => {
+                let mem_idx = r.read_u32_leb()?;
+                if mem_idx != 0 {
+                    return Err("multi-mem".into());
+                }
+                let dst = alloc_gpr(&vstack, &[])?;
+                a.mov_rr64(dst, Gpr::R15);
+                a.shr_ri64(dst, 16);
+                vstack.push(VVal::GprI32(dst, None));
             }
             0x41 => {
                 let c = r.read_i32_leb()?;
@@ -483,31 +675,41 @@ fn try_compile_tier2_regalloc(
             }
             0x44 => {
                 let bits = u64::from_le_bytes(r.read_bytes(8)?.try_into().unwrap());
-                a.mov_ri64(Gpr::Rax, bits);
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                vstack.push(VVal::ConstF64(bits));
             }
-            // Fused i32 compare + br_if!
+            // Fused i32 compare + br_if (with counted-loop induction bound extraction!)
             0x46..=0x4F => {
                 let cond = match op {
-                    0x46 => Cond::E, 0x47 => Cond::Ne, 0x48 => Cond::L, 0x49 => Cond::B,
-                    0x4A => Cond::G, 0x4B => Cond::A, 0x4C => Cond::Le, 0x4D => Cond::Be,
-                    0x4E => Cond::Ge, 0x4F => Cond::Ae, _ => unreachable!(),
+                    0x46 => Cond::E,
+                    0x47 => Cond::Ne,
+                    0x48 => Cond::L,
+                    0x49 => Cond::B,
+                    0x4A => Cond::G,
+                    0x4B => Cond::A,
+                    0x4C => Cond::Le,
+                    0x4D => Cond::Be,
+                    0x4E => Cond::Ge,
+                    0x4F => Cond::Ae,
+                    _ => unreachable!(),
                 };
                 let rhs = vstack.pop().ok_or("underflow")?;
                 let lhs = vstack.pop().ok_or("underflow")?;
-                // Emit cmp directly on pinned local registers & immediate constants!
                 match (lhs, rhs) {
-                    (VVal::Local(l), VVal::ConstI32(c)) => a.cmp_ri32(local_gpr(l), c),
-                    (VVal::Local(l), VVal::Local(rr)) => a.cmp_rr32(local_gpr(l), local_gpr(rr)),
+                    (VVal::LocalI32(l), VVal::ConstI32(c)) => a.cmp_ri32(local_gpr(l), c),
+                    (VVal::LocalI32(l), VVal::LocalI32(rr)) => {
+                        a.cmp_rr32(local_gpr(l), local_gpr(rr))
+                    }
+                    (VVal::GprI32(g, _), VVal::ConstI32(c)) => a.cmp_ri32(g, c),
+                    (VVal::GprI32(g, _), VVal::LocalI32(rr)) => a.cmp_rr32(g, local_gpr(rr)),
+                    (VVal::GprI32(lg, _), VVal::GprI32(rg, _)) => a.cmp_rr32(lg, rg),
                     _ => {
-                        materialize(&mut a, rhs, Gpr::Rcx);
-                        materialize(&mut a, lhs, Gpr::Rax);
-                        a.cmp_rr32(Gpr::Rax, Gpr::Rcx);
+                        let tmp = alloc_gpr(&vstack, &[])?;
+                        materialize_i32(&mut a, lhs, tmp)?;
+                        materialize_i32(&mut a, rhs, Gpr::R11)?;
+                        a.cmp_rr32(tmp, Gpr::R11);
                     }
                 }
                 if r.peek_u8() == Some(0x0D) {
-                    // Fuse immediately with br_if!
                     let _ = r.read_u8()?;
                     let depth = r.read_u32_leb()? as usize;
                     let idx = ctrl.len().saturating_sub(1 + depth);
@@ -516,13 +718,26 @@ fn try_compile_tier2_regalloc(
                         _ => ctrl[idx].end_label,
                     };
                     a.jcc(cond, target);
+                    // On fallthrough of `if local >=u N { br_if exit }`, we know `local < N`!
+                    if ctrl[idx].kind != T2BlockKind::Loop {
+                        if let (VVal::LocalI32(l), VVal::ConstI32(n)) = (lhs, rhs) {
+                            let nu = n as u32;
+                            if op == 0x4F && nu > 0 {
+                                // i >=u N exited -> i <= N - 1
+                                loop_local_bound[l as usize] = Some((nu - 1) as u64);
+                            } else if op == 0x4B {
+                                // i >u N exited -> i <= N
+                                loop_local_bound[l as usize] = Some(nu as u64);
+                            }
+                        }
+                    }
                 } else {
-                    a.setcc(cond, Gpr::Rax);
-                    a.push(Gpr::Rax);
-                    vstack.push(VVal::Stack);
+                    let dst = alloc_gpr(&vstack, &[])?;
+                    a.setcc(cond, dst);
+                    vstack.push(VVal::GprI32(dst, Some(1)));
                 }
             }
-            // i32.add with constant folding & in-place `local.set` fusion!
+            // i32.add with constant folding, in-place `local.set` fusion, and register result
             0x6A => {
                 let rhs = vstack.pop().ok_or("underflow")?;
                 let lhs = vstack.pop().ok_or("underflow")?;
@@ -530,33 +745,43 @@ fn try_compile_tier2_regalloc(
                     vstack.push(VVal::ConstI32(x.wrapping_add(y)));
                     continue;
                 }
-                // Check for in-place `local.set k` right after `i32.add`!
                 if r.peek_u8() == Some(0x21) {
                     let save_pos = r.pos;
                     let _ = r.read_u8()?;
                     let set_idx = r.read_u32_leb()?;
-                    if !vstack.iter().any(|&v| v == VVal::Local(set_idx)) {
+                    if locals.get(set_idx as usize) == Some(&ValType::I32)
+                        && !vstack.iter().any(|&v| v == VVal::LocalI32(set_idx))
+                    {
                         let dst = local_gpr(set_idx);
                         match (lhs, rhs) {
-                            (VVal::Local(l), VVal::ConstI32(c)) if l == set_idx => {
+                            (VVal::LocalI32(l), VVal::ConstI32(c)) if l == set_idx => {
                                 a.add_ri32(dst, c);
+                                loop_local_bound[set_idx as usize] = None;
                                 continue;
                             }
-                            (VVal::ConstI32(c), VVal::Local(rr)) if rr == set_idx => {
+                            (VVal::ConstI32(c), VVal::LocalI32(rr)) if rr == set_idx => {
                                 a.add_ri32(dst, c);
+                                loop_local_bound[set_idx as usize] = None;
                                 continue;
                             }
-                            (VVal::Local(l), VVal::Local(rr)) if l == set_idx => {
+                            (VVal::LocalI32(l), VVal::LocalI32(rr)) if l == set_idx => {
                                 a.add_rr32(dst, local_gpr(rr));
+                                loop_local_bound[set_idx as usize] = None;
                                 continue;
                             }
-                            (VVal::Local(l), VVal::Local(rr)) if rr == set_idx => {
+                            (VVal::LocalI32(l), VVal::LocalI32(rr)) if rr == set_idx => {
                                 a.add_rr32(dst, local_gpr(l));
+                                loop_local_bound[set_idx as usize] = None;
                                 continue;
                             }
-                            (VVal::Local(l), VVal::Stack) if l == set_idx => {
-                                a.pop(Gpr::Rax);
-                                a.add_rr32(dst, Gpr::Rax);
+                            (VVal::LocalI32(l), VVal::GprI32(g, _)) if l == set_idx => {
+                                a.add_rr32(dst, g);
+                                loop_local_bound[set_idx as usize] = None;
+                                continue;
+                            }
+                            (VVal::GprI32(g, _), VVal::LocalI32(rr)) if rr == set_idx => {
+                                a.add_rr32(dst, g);
+                                loop_local_bound[set_idx as usize] = None;
                                 continue;
                             }
                             _ => {}
@@ -564,235 +789,636 @@ fn try_compile_tier2_regalloc(
                     }
                     r.pos = save_pos;
                 }
-                match (lhs, rhs) {
-                    (VVal::Local(l), VVal::ConstI32(c)) => {
-                        a.mov_rr32(Gpr::Rax, local_gpr(l));
-                        a.add_ri32(Gpr::Rax, c);
+                let dst = match (lhs, rhs) {
+                    (VVal::GprI32(g, _), VVal::ConstI32(c)) => {
+                        a.add_ri32(g, c);
+                        g
                     }
-                    (VVal::Local(l), VVal::Local(rr)) => {
-                        a.mov_rr32(Gpr::Rax, local_gpr(l));
-                        a.add_rr32(Gpr::Rax, local_gpr(rr));
+                    (VVal::ConstI32(c), VVal::GprI32(g, _)) => {
+                        a.add_ri32(g, c);
+                        g
                     }
-                    (VVal::Stack, VVal::Local(rr)) => {
-                        a.pop(Gpr::Rax);
-                        a.add_rr32(Gpr::Rax, local_gpr(rr));
+                    (VVal::GprI32(g, _), VVal::LocalI32(rr)) => {
+                        a.add_rr32(g, local_gpr(rr));
+                        g
                     }
-                    (VVal::Stack, VVal::ConstI32(c)) => {
-                        a.pop(Gpr::Rax);
-                        a.add_ri32(Gpr::Rax, c);
+                    (VVal::LocalI32(l), VVal::GprI32(g, _)) => {
+                        a.add_rr32(g, local_gpr(l));
+                        g
+                    }
+                    (VVal::GprI32(lg, _), VVal::GprI32(rg, _)) => {
+                        a.add_rr32(lg, rg);
+                        lg
+                    }
+                    (VVal::LocalI32(l), VVal::ConstI32(c)) => {
+                        let d = alloc_gpr(&vstack, &[])?;
+                        a.mov_rr32(d, local_gpr(l));
+                        a.add_ri32(d, c);
+                        d
+                    }
+                    (VVal::LocalI32(l), VVal::LocalI32(rr)) => {
+                        let d = alloc_gpr(&vstack, &[])?;
+                        a.mov_rr32(d, local_gpr(l));
+                        a.add_rr32(d, local_gpr(rr));
+                        d
                     }
                     _ => {
-                        materialize(&mut a, rhs, Gpr::Rcx);
-                        materialize(&mut a, lhs, Gpr::Rax);
-                        a.add_rr32(Gpr::Rax, Gpr::Rcx);
+                        let d = alloc_gpr(&vstack, &[])?;
+                        materialize_i32(&mut a, lhs, d)?;
+                        materialize_i32(&mut a, rhs, Gpr::R11)?;
+                        a.add_rr32(d, Gpr::R11);
+                        d
                     }
-                }
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                };
+                vstack.push(VVal::GprI32(dst, None));
             }
             0x6B => {
                 let rhs = vstack.pop().ok_or("underflow")?;
                 let lhs = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, rhs, Gpr::Rcx);
-                materialize(&mut a, lhs, Gpr::Rax);
-                a.sub_rr32(Gpr::Rax, Gpr::Rcx);
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                if let (VVal::ConstI32(x), VVal::ConstI32(y)) = (lhs, rhs) {
+                    vstack.push(VVal::ConstI32(x.wrapping_sub(y)));
+                    continue;
+                }
+                let dst = match (lhs, rhs) {
+                    (VVal::GprI32(g, _), VVal::LocalI32(rr)) => {
+                        a.sub_rr32(g, local_gpr(rr));
+                        g
+                    }
+                    (VVal::GprI32(lg, _), VVal::GprI32(rg, _)) => {
+                        a.sub_rr32(lg, rg);
+                        lg
+                    }
+                    _ => {
+                        let d = alloc_gpr(&vstack, &[])?;
+                        materialize_i32(&mut a, lhs, d)?;
+                        materialize_i32(&mut a, rhs, Gpr::R11)?;
+                        a.sub_rr32(d, Gpr::R11);
+                        d
+                    }
+                };
+                vstack.push(VVal::GprI32(dst, None));
             }
+            // i32.and (with range bound propagation!)
             0x71 => {
                 let rhs = vstack.pop().ok_or("underflow")?;
                 let lhs = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, rhs, Gpr::Rcx);
-                materialize(&mut a, lhs, Gpr::Rax);
-                a.and_rr32(Gpr::Rax, Gpr::Rcx);
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                if let (VVal::ConstI32(x), VVal::ConstI32(y)) = (lhs, rhs) {
+                    vstack.push(VVal::ConstI32(x & y));
+                    continue;
+                }
+                let lb = val_upper_bound(lhs, &loop_local_bound);
+                let rb = val_upper_bound(rhs, &loop_local_bound);
+                let bound = match (lb, rb) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let dst = match (lhs, rhs) {
+                    (VVal::GprI32(g, _), VVal::ConstI32(c)) => {
+                        a.and_ri32(g, c);
+                        g
+                    }
+                    (VVal::ConstI32(c), VVal::GprI32(g, _)) => {
+                        a.and_ri32(g, c);
+                        g
+                    }
+                    (VVal::LocalI32(l), VVal::ConstI32(c)) => {
+                        let d = alloc_gpr(&vstack, &[])?;
+                        a.mov_rr32(d, local_gpr(l));
+                        a.and_ri32(d, c);
+                        d
+                    }
+                    (VVal::ConstI32(c), VVal::LocalI32(rr)) => {
+                        let d = alloc_gpr(&vstack, &[])?;
+                        a.mov_rr32(d, local_gpr(rr));
+                        a.and_ri32(d, c);
+                        d
+                    }
+                    (VVal::GprI32(lg, _), VVal::GprI32(rg, _)) => {
+                        a.and_rr32(lg, rg);
+                        lg
+                    }
+                    _ => {
+                        let d = alloc_gpr(&vstack, &[])?;
+                        materialize_i32(&mut a, lhs, d)?;
+                        materialize_i32(&mut a, rhs, Gpr::R11)?;
+                        a.and_rr32(d, Gpr::R11);
+                        d
+                    }
+                };
+                vstack.push(VVal::GprI32(dst, bound));
             }
+            // i32.or
             0x72 => {
                 let rhs = vstack.pop().ok_or("underflow")?;
                 let lhs = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, rhs, Gpr::Rcx);
-                materialize(&mut a, lhs, Gpr::Rax);
-                a.or_rr32(Gpr::Rax, Gpr::Rcx);
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                if let (VVal::ConstI32(x), VVal::ConstI32(y)) = (lhs, rhs) {
+                    vstack.push(VVal::ConstI32(x | y));
+                    continue;
+                }
+                let dst = match (lhs, rhs) {
+                    (VVal::GprI32(g, _), VVal::ConstI32(c)) => {
+                        a.or_ri32(g, c);
+                        g
+                    }
+                    (VVal::ConstI32(c), VVal::GprI32(g, _)) => {
+                        a.or_ri32(g, c);
+                        g
+                    }
+                    (VVal::LocalI32(l), VVal::ConstI32(c)) => {
+                        let d = alloc_gpr(&vstack, &[])?;
+                        a.mov_rr32(d, local_gpr(l));
+                        a.or_ri32(d, c);
+                        d
+                    }
+                    (VVal::GprI32(lg, _), VVal::GprI32(rg, _)) => {
+                        a.or_rr32(lg, rg);
+                        lg
+                    }
+                    _ => {
+                        let d = alloc_gpr(&vstack, &[])?;
+                        materialize_i32(&mut a, lhs, d)?;
+                        materialize_i32(&mut a, rhs, Gpr::R11)?;
+                        a.or_rr32(d, Gpr::R11);
+                        d
+                    }
+                };
+                vstack.push(VVal::GprI32(dst, None));
             }
+            // i32.xor
             0x73 => {
                 let rhs = vstack.pop().ok_or("underflow")?;
                 let lhs = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, rhs, Gpr::Rcx);
-                materialize(&mut a, lhs, Gpr::Rax);
-                a.xor_rr32(Gpr::Rax, Gpr::Rcx);
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                if let (VVal::ConstI32(x), VVal::ConstI32(y)) = (lhs, rhs) {
+                    vstack.push(VVal::ConstI32(x ^ y));
+                    continue;
+                }
+                let dst = match (lhs, rhs) {
+                    (VVal::GprI32(g, _), VVal::LocalI32(rr)) => {
+                        a.xor_rr32(g, local_gpr(rr));
+                        g
+                    }
+                    (VVal::LocalI32(l), VVal::GprI32(g, _)) => {
+                        a.xor_rr32(g, local_gpr(l));
+                        g
+                    }
+                    (VVal::GprI32(lg, _), VVal::GprI32(rg, _)) => {
+                        a.xor_rr32(lg, rg);
+                        lg
+                    }
+                    _ => {
+                        let d = alloc_gpr(&vstack, &[])?;
+                        materialize_i32(&mut a, lhs, d)?;
+                        materialize_i32(&mut a, rhs, Gpr::R11)?;
+                        a.xor_rr32(d, Gpr::R11);
+                        d
+                    }
+                };
+                vstack.push(VVal::GprI32(dst, None));
             }
+            // i32.shl (with immediate shift & range bound propagation for BCE!)
+            0x74 => {
+                let rhs = vstack.pop().ok_or("underflow")?;
+                let lhs = vstack.pop().ok_or("underflow")?;
+                if let (VVal::ConstI32(x), VVal::ConstI32(y)) = (lhs, rhs) {
+                    vstack.push(VVal::ConstI32(x.wrapping_shl(y as u32)));
+                    continue;
+                }
+                if let VVal::ConstI32(c) = rhs {
+                    let shift = (c as u32) & 31;
+                    let bound = val_upper_bound(lhs, &loop_local_bound).and_then(|b| {
+                        let s = b.checked_shl(shift)?;
+                        if s <= u32::MAX as u64 { Some(s) } else { None }
+                    });
+                    let dst = match lhs {
+                        VVal::GprI32(g, _) => {
+                            if shift != 0 {
+                                a.shl_ri32(g, shift as u8);
+                            }
+                            g
+                        }
+                        _ => {
+                            let d = alloc_gpr(&vstack, &[])?;
+                            materialize_i32(&mut a, lhs, d)?;
+                            if shift != 0 {
+                                a.shl_ri32(d, shift as u8);
+                            }
+                            d
+                        }
+                    };
+                    vstack.push(VVal::GprI32(dst, bound));
+                } else {
+                    if vstack.iter().any(|v| matches!(v, VVal::GprI32(Gpr::Rcx, _))) {
+                        return Err("rcx busy for dynamic shl".into());
+                    }
+                    let d = match lhs {
+                        VVal::GprI32(g, _) if g != Gpr::Rcx => g,
+                        _ => {
+                            let d = alloc_gpr(&vstack, &[Gpr::Rcx])?;
+                            materialize_i32(&mut a, lhs, d)?;
+                            d
+                        }
+                    };
+                    materialize_i32(&mut a, rhs, Gpr::Rcx)?;
+                    a.shl_cl32(d);
+                    vstack.push(VVal::GprI32(d, None));
+                }
+            }
+            // i32.rotl (with immediate rotate fast path!)
             0x77 => {
                 let rhs = vstack.pop().ok_or("underflow")?;
                 let lhs = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, rhs, Gpr::Rcx);
-                materialize(&mut a, lhs, Gpr::Rax);
-                a.rol_cl32(Gpr::Rax);
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                if let (VVal::ConstI32(x), VVal::ConstI32(y)) = (lhs, rhs) {
+                    vstack.push(VVal::ConstI32((x as u32).rotate_left(y as u32) as i32));
+                    continue;
+                }
+                if let VVal::ConstI32(c) = rhs {
+                    let shift = (c as u32) & 31;
+                    let dst = match lhs {
+                        VVal::GprI32(g, _) => {
+                            if shift != 0 {
+                                a.rol_ri32(g, shift as u8);
+                            }
+                            g
+                        }
+                        _ => {
+                            let d = alloc_gpr(&vstack, &[])?;
+                            materialize_i32(&mut a, lhs, d)?;
+                            if shift != 0 {
+                                a.rol_ri32(d, shift as u8);
+                            }
+                            d
+                        }
+                    };
+                    vstack.push(VVal::GprI32(dst, None));
+                } else {
+                    if vstack.iter().any(|v| matches!(v, VVal::GprI32(Gpr::Rcx, _))) {
+                        return Err("rcx busy for dynamic rotl".into());
+                    }
+                    let d = match lhs {
+                        VVal::GprI32(g, _) if g != Gpr::Rcx => g,
+                        _ => {
+                            let d = alloc_gpr(&vstack, &[Gpr::Rcx])?;
+                            materialize_i32(&mut a, lhs, d)?;
+                            d
+                        }
+                    };
+                    materialize_i32(&mut a, rhs, Gpr::Rcx)?;
+                    a.rol_cl32(d);
+                    vstack.push(VVal::GprI32(d, None));
+                }
             }
             0x67 => {
                 let v = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, v, Gpr::Rcx);
+                let dst = alloc_gpr(&vstack, &[])?;
+                materialize_i32(&mut a, v, Gpr::R11)?;
                 let z = a.create_label();
                 let d = a.create_label();
-                a.test_rr32(Gpr::Rcx, Gpr::Rcx);
+                a.test_rr32(Gpr::R11, Gpr::R11);
                 a.jcc(Cond::E, z);
-                a.bsr32(Gpr::Rax, Gpr::Rcx);
-                a.mov_ri32(Gpr::Rcx, 31);
-                a.sub_rr32(Gpr::Rcx, Gpr::Rax);
-                a.mov_rr32(Gpr::Rax, Gpr::Rcx);
+                a.bsr32(dst, Gpr::R11);
+                a.mov_ri32(Gpr::R11, 31);
+                a.sub_rr32(Gpr::R11, dst);
+                a.mov_rr32(dst, Gpr::R11);
                 a.jmp(d);
                 a.bind_label(z);
-                a.mov_ri32(Gpr::Rax, 32);
+                a.mov_ri32(dst, 32);
                 a.bind_label(d);
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                vstack.push(VVal::GprI32(dst, Some(32)));
             }
             0x68 => {
                 let v = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, v, Gpr::Rcx);
+                let dst = alloc_gpr(&vstack, &[])?;
+                materialize_i32(&mut a, v, Gpr::R11)?;
                 let z = a.create_label();
                 let d = a.create_label();
-                a.test_rr32(Gpr::Rcx, Gpr::Rcx);
+                a.test_rr32(Gpr::R11, Gpr::R11);
                 a.jcc(Cond::E, z);
-                a.bsf32(Gpr::Rax, Gpr::Rcx);
+                a.bsf32(dst, Gpr::R11);
                 a.jmp(d);
                 a.bind_label(z);
-                a.mov_ri32(Gpr::Rax, 32);
+                a.mov_ri32(dst, 32);
                 a.bind_label(d);
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                vstack.push(VVal::GprI32(dst, Some(32)));
             }
             0x69 => {
                 let v = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, v, Gpr::Rcx);
-                a.popcnt32(Gpr::Rax, Gpr::Rcx);
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                let dst = alloc_gpr(&vstack, &[])?;
+                match v {
+                    VVal::LocalI32(l) => a.popcnt32(dst, local_gpr(l)),
+                    VVal::GprI32(g, _) => a.popcnt32(dst, g),
+                    _ => {
+                        materialize_i32(&mut a, v, Gpr::R11)?;
+                        a.popcnt32(dst, Gpr::R11);
+                    }
+                }
+                vstack.push(VVal::GprI32(dst, Some(32)));
             }
+            // XMM-resident f64.sqrt (zero stack / GPR traffic!)
             0x9F => {
                 let v = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, v, Gpr::Rax);
-                a.movq_xmm_gpr(Xmm::Xmm0, Gpr::Rax);
-                a.sse_sd_rr(0x51, Xmm::Xmm0, Xmm::Xmm0);
-                a.movq_gpr_xmm(Gpr::Rax, Xmm::Xmm0);
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                let dst = match v {
+                    VVal::XmmF64(x) => {
+                        a.sse_sd_rr(0x51, x, x);
+                        x
+                    }
+                    VVal::LocalF64(l) => {
+                        let d = alloc_xmm(&vstack, xmm_depth, &[])?;
+                        a.sse_sd_rr(0x51, d, local_xmm(l));
+                        d
+                    }
+                    _ => {
+                        let d = alloc_xmm(&vstack, xmm_depth, &[])?;
+                        materialize_f64(&mut a, v, d)?;
+                        a.sse_sd_rr(0x51, d, d);
+                        d
+                    }
+                };
+                vstack.push(VVal::XmmF64(dst));
             }
-            0xA0 => {
+            // XMM-resident f64.add / sub / mul / div (with RIP-relative const & in-place local.set fusion!)
+            0xA0..=0xA3 => {
+                let sse_op = match op {
+                    0xA0 => 0x58, // addsd
+                    0xA1 => 0x5C, // subsd
+                    0xA2 => 0x59, // mulsd
+                    0xA3 => 0x5E, // divsd
+                    _ => unreachable!(),
+                };
+                let commutative = op == 0xA0 || op == 0xA2;
                 let rhs = vstack.pop().ok_or("underflow")?;
                 let lhs = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, rhs, Gpr::Rcx);
-                materialize(&mut a, lhs, Gpr::Rax);
-                a.movq_xmm_gpr(Xmm::Xmm0, Gpr::Rax);
-                a.movq_xmm_gpr(Xmm::Xmm1, Gpr::Rcx);
-                a.sse_sd_rr(0x58, Xmm::Xmm0, Xmm::Xmm1);
-                a.movq_gpr_xmm(Gpr::Rax, Xmm::Xmm0);
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                if let (VVal::ConstF64(xb), VVal::ConstF64(yb)) = (lhs, rhs) {
+                    let x = f64::from_bits(xb);
+                    let y = f64::from_bits(yb);
+                    let res = match op {
+                        0xA0 => x + y,
+                        0xA1 => x - y,
+                        0xA2 => x * y,
+                        0xA3 => x / y,
+                        _ => unreachable!(),
+                    };
+                    vstack.push(VVal::ConstF64(res.to_bits()));
+                    continue;
+                }
+                // Check for in-place `local.set k` directly into pinned XMM local!
+                if r.peek_u8() == Some(0x21) {
+                    let save_pos = r.pos;
+                    let _ = r.read_u8()?;
+                    let set_idx = r.read_u32_leb()?;
+                    if locals.get(set_idx as usize) == Some(&ValType::F64)
+                        && !vstack.iter().any(|&v| v == VVal::LocalF64(set_idx))
+                    {
+                        let dst = local_xmm(set_idx);
+                        match (lhs, rhs) {
+                            (VVal::LocalF64(l), VVal::XmmF64(rx)) if l == set_idx => {
+                                a.sse_sd_rr(sse_op, dst, rx);
+                                continue;
+                            }
+                            (VVal::LocalF64(l), VVal::LocalF64(rl)) if l == set_idx => {
+                                a.sse_sd_rr(sse_op, dst, local_xmm(rl));
+                                continue;
+                            }
+                            (VVal::LocalF64(l), VVal::ConstF64(bits)) if l == set_idx => {
+                                a.sse_sd_const(sse_op, dst, bits);
+                                continue;
+                            }
+                            (VVal::XmmF64(lx), VVal::LocalF64(rl))
+                                if commutative && rl == set_idx =>
+                            {
+                                a.sse_sd_rr(sse_op, dst, lx);
+                                continue;
+                            }
+                            (VVal::ConstF64(bits), VVal::LocalF64(rl))
+                                if commutative && rl == set_idx =>
+                            {
+                                a.sse_sd_const(sse_op, dst, bits);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    r.pos = save_pos;
+                }
+                let dst = match (lhs, rhs) {
+                    (VVal::XmmF64(lx), VVal::ConstF64(bits)) => {
+                        a.sse_sd_const(sse_op, lx, bits);
+                        lx
+                    }
+                    (VVal::ConstF64(bits), VVal::XmmF64(rx)) if commutative => {
+                        a.sse_sd_const(sse_op, rx, bits);
+                        rx
+                    }
+                    (VVal::XmmF64(lx), VVal::XmmF64(rx)) => {
+                        a.sse_sd_rr(sse_op, lx, rx);
+                        lx
+                    }
+                    (VVal::XmmF64(lx), VVal::LocalF64(rl)) => {
+                        a.sse_sd_rr(sse_op, lx, local_xmm(rl));
+                        lx
+                    }
+                    (VVal::LocalF64(ll), VVal::XmmF64(rx)) if commutative => {
+                        a.sse_sd_rr(sse_op, rx, local_xmm(ll));
+                        rx
+                    }
+                    _ => {
+                        let d = alloc_xmm(&vstack, xmm_depth, &[])?;
+                        materialize_f64(&mut a, lhs, d)?;
+                        match rhs {
+                            VVal::ConstF64(bits) => a.sse_sd_const(sse_op, d, bits),
+                            VVal::LocalF64(rl) => a.sse_sd_rr(sse_op, d, local_xmm(rl)),
+                            VVal::XmmF64(rx) => a.sse_sd_rr(sse_op, d, rx),
+                            _ => return Err("f64 rhs type".into()),
+                        }
+                        d
+                    }
+                };
+                vstack.push(VVal::XmmF64(dst));
             }
+            // i32.trunc_f64_s directly from XMM!
             0xAA => {
                 let v = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, v, Gpr::Rax);
-                a.movq_xmm_gpr(Xmm::Xmm0, Gpr::Rax);
-                a.cvttsd2si(Gpr::Rax, Xmm::Xmm0, false);
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                let dst = alloc_gpr(&vstack, &[])?;
+                match v {
+                    VVal::LocalF64(l) => a.cvttsd2si(dst, local_xmm(l), false),
+                    VVal::XmmF64(x) => a.cvttsd2si(dst, x, false),
+                    VVal::ConstF64(bits) => {
+                        let tmp = alloc_xmm(&vstack, xmm_depth, &[])?;
+                        a.sse_sd_const(0x10, tmp, bits);
+                        a.cvttsd2si(dst, tmp, false);
+                    }
+                    _ => return Err("i32.trunc_f64_s expected f64".into()),
+                }
+                vstack.push(VVal::GprI32(dst, None));
             }
+            // f64.convert_i32_s directly into XMM!
             0xB7 => {
                 let v = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, v, Gpr::Rax);
-                a.cvtsi2sd(Xmm::Xmm0, Gpr::Rax, false);
-                a.movq_gpr_xmm(Gpr::Rax, Xmm::Xmm0);
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                let dst = alloc_xmm(&vstack, xmm_depth, &[])?;
+                match v {
+                    VVal::LocalI32(l) => a.cvtsi2sd(dst, local_gpr(l), false),
+                    VVal::GprI32(g, _) => a.cvtsi2sd(dst, g, false),
+                    VVal::ConstI32(c) => {
+                        a.mov_ri32(Gpr::R11, c);
+                        a.cvtsi2sd(dst, Gpr::R11, false);
+                    }
+                    _ => return Err("f64.convert_i32_s expected i32".into()),
+                }
+                vstack.push(VVal::XmmF64(dst));
             }
-            // Sub-word memory load/store with direct register addressing
-            0x2C | 0x2D | 0x2E | 0x2F => {
+            // Memory loads (i32.load + sub-word loads) with Tier-2 Bounds-Check Elimination!
+            0x28 | 0x2C | 0x2D | 0x2E | 0x2F => {
                 let align = r.read_u32_leb()?;
-                if (align & 0x40) != 0 { return Err("multi-mem".into()); }
+                if (align & 0x40) != 0 {
+                    return Err("multi-mem".into());
+                }
                 let offset = r.read_u32_leb()?;
-                let size: u64 = if op <= 0x2D { 1 } else { 2 };
+                let size: u64 = match op {
+                    0x28 => 4,
+                    0x2C | 0x2D => 1,
+                    _ => 2,
+                };
                 let addr = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, addr, Gpr::R11);
-                a.mov_rr32(Gpr::R11, Gpr::R11);
-                a.mov_ri64(Gpr::Rdx, (offset as u64) + size);
-                a.add_rr64(Gpr::Rdx, Gpr::R11);
-                a.cmp_rr64(Gpr::Rdx, Gpr::R15);
-                a.jcc(Cond::A, trap_oob);
-                need_oob = true;
+                let max_end = val_upper_bound(addr, &loop_local_bound)
+                    .and_then(|b| b.checked_add(offset as u64)?.checked_add(size));
+                let bce_proven = max_end.map(|e| e <= checked_mem_len).unwrap_or(false);
+
+                let idx_reg = match addr {
+                    VVal::GprI32(g, _) if bce_proven => g,
+                    _ => {
+                        materialize_i32(&mut a, addr, Gpr::R11)?;
+                        Gpr::R11
+                    }
+                };
+                if !bce_proven {
+                    let chk = alloc_gpr(&vstack, &[idx_reg])?;
+                    a.mov_ri64(chk, (offset as u64) + size);
+                    a.add_rr64(chk, idx_reg);
+                    a.cmp_rr64(chk, Gpr::R15);
+                    a.jcc(Cond::A, trap_oob);
+                    need_oob = true;
+                }
+                let dst = match addr {
+                    VVal::GprI32(g, _) => g,
+                    _ => alloc_gpr(&vstack, &[idx_reg])?,
+                };
                 let disp = offset as i32;
                 match op {
-                    0x2C => a.movsx32_rm8_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp),
-                    0x2D => a.movzx_rm8_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp, false),
-                    0x2E => a.movsx32_rm16_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp),
-                    _ => a.movzx_rm16_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp, false),
+                    0x28 => a.mov_rm32_idx(dst, Gpr::R14, idx_reg, disp),
+                    0x2C => a.movsx32_rm8_idx(dst, Gpr::R14, idx_reg, disp),
+                    0x2D => a.movzx_rm8_idx(dst, Gpr::R14, idx_reg, disp, false),
+                    0x2E => a.movsx32_rm16_idx(dst, Gpr::R14, idx_reg, disp),
+                    _ => a.movzx_rm16_idx(dst, Gpr::R14, idx_reg, disp, false),
                 }
-                a.push(Gpr::Rax);
-                vstack.push(VVal::Stack);
+                let load_bound = match op {
+                    0x2D => Some(0xFF),
+                    0x2F => Some(0xFFFF),
+                    _ => None,
+                };
+                vstack.push(VVal::GprI32(dst, load_bound));
             }
-            0x3A | 0x3B => {
+            // Memory stores (i32.store + sub-word stores) with Tier-2 Bounds-Check Elimination!
+            0x36 | 0x3A | 0x3B => {
                 let align = r.read_u32_leb()?;
-                if (align & 0x40) != 0 { return Err("multi-mem".into()); }
+                if (align & 0x40) != 0 {
+                    return Err("multi-mem".into());
+                }
                 let offset = r.read_u32_leb()?;
-                let size: u64 = if op == 0x3A { 1 } else { 2 };
+                let size: u64 = match op {
+                    0x36 => 4,
+                    0x3A => 1,
+                    _ => 2,
+                };
                 let val = vstack.pop().ok_or("underflow")?;
                 let addr = vstack.pop().ok_or("underflow")?;
-                materialize(&mut a, val, Gpr::Rax);
-                materialize(&mut a, addr, Gpr::R11);
-                a.mov_rr32(Gpr::R11, Gpr::R11);
-                a.mov_ri64(Gpr::Rdx, (offset as u64) + size);
-                a.add_rr64(Gpr::Rdx, Gpr::R11);
-                a.cmp_rr64(Gpr::Rdx, Gpr::R15);
-                a.jcc(Cond::A, trap_oob);
-                need_oob = true;
-                if op == 0x3A {
-                    a.mov_mr8_idx(Gpr::R14, Gpr::R11, offset as i32, Gpr::Rax);
-                } else {
-                    a.mov_mr16_idx(Gpr::R14, Gpr::R11, offset as i32, Gpr::Rax);
+                let max_end = val_upper_bound(addr, &loop_local_bound)
+                    .and_then(|b| b.checked_add(offset as u64)?.checked_add(size));
+                let bce_proven = max_end.map(|e| e <= checked_mem_len).unwrap_or(false);
+
+                let idx_reg = match addr {
+                    VVal::GprI32(g, _) => g,
+                    _ => {
+                        materialize_i32(&mut a, addr, Gpr::R11)?;
+                        Gpr::R11
+                    }
+                };
+                let val_reg = match val {
+                    VVal::LocalI32(l) => local_gpr(l),
+                    VVal::GprI32(g, _) => g,
+                    _ => {
+                        let tmp = alloc_gpr(&vstack, &[idx_reg])?;
+                        materialize_i32(&mut a, val, tmp)?;
+                        tmp
+                    }
+                };
+                if !bce_proven {
+                    let chk = alloc_gpr(&vstack, &[idx_reg, val_reg])?;
+                    a.mov_ri64(chk, (offset as u64) + size);
+                    a.add_rr64(chk, idx_reg);
+                    a.cmp_rr64(chk, Gpr::R15);
+                    a.jcc(Cond::A, trap_oob);
+                    need_oob = true;
+                }
+                let disp = offset as i32;
+                match op {
+                    0x36 => a.mov_mr32_idx(Gpr::R14, idx_reg, disp, val_reg),
+                    0x3A => a.mov_mr8_idx(Gpr::R14, idx_reg, disp, val_reg),
+                    _ => a.mov_mr16_idx(Gpr::R14, idx_reg, disp, val_reg),
                 }
             }
             // Inline hardware SSE2/SSE4.1 SIMD128 fast path (zero C FFI overhead!)
             0xFD => {
                 let simd_op = r.read_u32_leb()?;
                 let xreg = |d: u8| match d {
-                    0 => Xmm::Xmm0, 1 => Xmm::Xmm1, 2 => Xmm::Xmm2, 3 => Xmm::Xmm3,
-                    4 => Xmm::Xmm4, 5 => Xmm::Xmm5, 6 => Xmm::Xmm6, _ => Xmm::Xmm7,
+                    0 => Xmm::Xmm0,
+                    1 => Xmm::Xmm1,
+                    2 => Xmm::Xmm2,
+                    3 => Xmm::Xmm3,
+                    4 => Xmm::Xmm4,
+                    5 => Xmm::Xmm5,
+                    6 => Xmm::Xmm6,
+                    _ => Xmm::Xmm7,
                 };
                 match simd_op {
                     12 => {
                         let imm: [u8; 16] = r.read_bytes(16)?.try_into().unwrap();
-                        if xmm_depth >= 7 { return Err("xmm overflow".into()); }
+                        if xmm_depth >= 6 {
+                            return Err("xmm overflow".into());
+                        }
                         a.movdqa_const(xreg(xmm_depth), imm);
                         xmm_depth += 1;
                     }
                     174 => {
-                        if xmm_depth < 2 { return Err("xmm underflow".into()); }
+                        if xmm_depth < 2 {
+                            return Err("xmm underflow".into());
+                        }
                         xmm_depth -= 1;
                         a.paddd(xreg(xmm_depth - 1), xreg(xmm_depth));
                     }
                     177 => {
-                        if xmm_depth < 2 { return Err("xmm underflow".into()); }
+                        if xmm_depth < 2 {
+                            return Err("xmm underflow".into());
+                        }
                         xmm_depth -= 1;
                         a.psubd(xreg(xmm_depth - 1), xreg(xmm_depth));
                     }
                     181 => {
-                        if xmm_depth < 2 { return Err("xmm underflow".into()); }
+                        if xmm_depth < 2 {
+                            return Err("xmm underflow".into());
+                        }
                         xmm_depth -= 1;
                         a.pmulld(xreg(xmm_depth - 1), xreg(xmm_depth));
                     }
                     27 => {
                         let lane = r.read_u8()?;
-                        if lane != 0 || xmm_depth == 0 { return Err("lane".into()); }
+                        if lane != 0 || xmm_depth == 0 {
+                            return Err("lane".into());
+                        }
                         xmm_depth -= 1;
-                        a.movd_gpr_xmm(Gpr::Rax, xreg(xmm_depth));
-                        a.push(Gpr::Rax);
-                        vstack.push(VVal::Stack);
+                        let dst = alloc_gpr(&vstack, &[])?;
+                        a.movd_gpr_xmm(dst, xreg(xmm_depth));
+                        vstack.push(VVal::GprI32(dst, None));
                     }
                     _ => return Err("simd fallback".into()),
                 }
@@ -801,9 +1427,16 @@ fn try_compile_tier2_regalloc(
         }
     }
 
-    if !ftype.results.is_empty() {
+    if let Some(&ret_ty) = ftype.results.first() {
         let ret_v = vstack.pop().ok_or("missing ret")?;
-        materialize(&mut a, ret_v, Gpr::Rax);
+        match ret_ty {
+            ValType::I32 => materialize_i32(&mut a, ret_v, Gpr::Rax)?,
+            ValType::F64 => {
+                materialize_f64(&mut a, ret_v, Xmm::Xmm0)?;
+                a.movq_gpr_xmm(Gpr::Rax, Xmm::Xmm0);
+            }
+            _ => return Err("ret type".into()),
+        }
     } else {
         a.xor_rr32(Gpr::Rax, Gpr::Rax);
     }
@@ -830,8 +1463,9 @@ fn try_compile_tier2_regalloc(
     })
 }
 
-/// Tier-2 entrypoint: runs the register-allocated optimizing JIT (pinned callee-saved locals,
-/// constant folding, fused compare-branch, in-place ALU, inline SSE SIMD) and falls back
+/// Tier-2 entrypoint: runs the register-allocated optimizing JIT (pinned callee-saved GPR locals,
+/// XMM-resident `f64` locals, scratch GPR/XMM operand stack, constant folding, fused compare-branch,
+/// in-place ALU/`f64` updates, loop Bounds-Check Elimination, inline SSE SIMD) and falls back
 /// cleanly to Tier-1 baseline for general module functions.
 pub fn compile_function_tier2(
     wasm: &[u8],
@@ -849,7 +1483,7 @@ pub fn compile_function_tier2(
 mod tests {
     use super::*;
     use wasm_x32_frontend::parse_module;
-    use wasm_x32_runtime::{invoke_jit_i64, VMContext};
+    use wasm_x32_runtime::{invoke_jit_i64, LinearMemory, VMContext};
     use wasm_x32_simdutf::SimdUtfHelperTable;
 
     #[test]
@@ -907,13 +1541,110 @@ mod tests {
         let m = parse_module(&w).unwrap();
         let t1 = compile_tier1(&w, &m, FuncIdx(0), CompileOptions::default()).unwrap();
         let t2 = compile_function_tier2(&w, &m, FuncIdx(0), CompileOptions::default()).unwrap();
-        assert!(t2.machine_code_len < t1.machine_code_len, "Tier-2 ({}) should be smaller than Tier-1 ({})", t2.machine_code_len, t1.machine_code_len);
+        assert!(
+            t2.machine_code_len < t1.machine_code_len,
+            "Tier-2 ({}) should be smaller than Tier-1 ({})",
+            t2.machine_code_len,
+            t1.machine_code_len
+        );
 
         let tbl = SimdUtfHelperTable::resolve();
         let mut vmctx = VMContext::new(None, core::ptr::null_mut(), &tbl);
         let r1 = unsafe { invoke_jit_i64(t1.code.entry_ptr(), &mut vmctx, 0, 0) }.unwrap();
         let r2 = unsafe { invoke_jit_i64(t2.code.entry_ptr(), &mut vmctx, 0, 0) }.unwrap();
         assert_eq!(r1 as i32, 49_995_000);
+        assert_eq!(r2 as i32, r1 as i32);
+    }
+
+    #[test]
+    fn tier2_f64_xmm_pinning_matches_tier1() {
+        // (func (export "f64k") (result i32) (local i32) (local f64) ...)
+        let mut body = vec![
+            0x02, 0x01, 0x7F, 0x01, 0x7C, // local 0: i32, local 1: f64
+            0x02, 0x40, // block
+            0x03, 0x40, // loop
+            0x20, 0x00, 0x41, 0xE8, 0x07, 0x4F, 0x0D, 0x01, // if i >=u 1000 { br 1 }
+            0x20, 0x01, // acc
+            0x20, 0x00, 0xB7, // f64.convert_i32_s(i)
+            0x44,
+        ];
+        body.extend_from_slice(&1.0f64.to_le_bytes());
+        body.extend_from_slice(&[
+            0xA0, // f64.add
+            0x9F, // f64.sqrt
+            0xA0, // f64.add
+            0x21, 0x01, // local.set 1
+            0x20, 0x00, 0x41, 0x01, 0x6A, 0x21, 0x00, // i += 1
+            0x0C, 0x00, 0x0B, 0x0B,
+            0x20, 0x01, 0xAA, 0x0B, // i32.trunc_f64_s(acc)
+        ]);
+        let mut w = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        w.extend_from_slice(&[0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F]);
+        w.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+        w.extend_from_slice(&[0x07, 0x08, 0x01, 0x04, b'f', b'6', b'4', b'k', 0x00, 0x00]);
+        w.extend_from_slice(&[0x0A, (2 + body.len()) as u8, 0x01, body.len() as u8]);
+        w.extend_from_slice(&body);
+
+        let m = parse_module(&w).unwrap();
+        let t1 = compile_tier1(&w, &m, FuncIdx(0), CompileOptions::default()).unwrap();
+        let t2 = try_compile_tier2_regalloc(&w, &m, FuncIdx(0), CompileOptions::default()).unwrap();
+        assert!(
+            t2.machine_code_len < t1.machine_code_len,
+            "Tier-2 f64 ({}) should be smaller than Tier-1 ({})",
+            t2.machine_code_len,
+            t1.machine_code_len
+        );
+
+        let tbl = SimdUtfHelperTable::resolve();
+        let mut vmctx = VMContext::new(None, core::ptr::null_mut(), &tbl);
+        let r1 = unsafe { invoke_jit_i64(t1.code.entry_ptr(), &mut vmctx, 0, 0) }.unwrap();
+        let r2 = unsafe { invoke_jit_i64(t2.code.entry_ptr(), &mut vmctx, 0, 0) }.unwrap();
+        assert_eq!(r2 as i32, r1 as i32);
+    }
+
+    #[test]
+    fn tier2_loop_bce_eliminates_bounds_checks() {
+        // (memory 1 1)
+        // Loop 0..1000: addr = (i & 0xFF) << 2; store8(addr, i); acc += load8_s(addr) + memory.size
+        let body = vec![
+            0x01, 0x02, 0x7F, // 2 i32 locals
+            0x02, 0x40, 0x03, 0x40,
+            0x20, 0x00, 0x41, 0xE8, 0x07, 0x4F, 0x0D, 0x01, // i >=u 1000 -> br 1
+            0x20, 0x00, 0x41, 0xFF, 0x01, 0x71, 0x41, 0x02, 0x74, // (i & 0xFF) << 2
+            0x20, 0x00, 0x3A, 0x00, 0x00, // i32.store8
+            0x20, 0x01, // acc
+            0x20, 0x00, 0x41, 0xFF, 0x01, 0x71, 0x41, 0x02, 0x74, // (i & 0xFF) << 2
+            0x2C, 0x00, 0x00, 0x6A, // + i32.load8_s
+            0x3F, 0x00, 0x6A, 0x21, 0x01, // + memory.size -> acc
+            0x20, 0x00, 0x41, 0x01, 0x6A, 0x21, 0x00, // i += 1
+            0x0C, 0x00, 0x0B, 0x0B,
+            0x20, 0x01, 0x0B,
+        ];
+        let mut w = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        w.extend_from_slice(&[0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F]);
+        w.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+        w.extend_from_slice(&[0x05, 0x04, 0x01, 0x01, 0x01, 0x01]); // memory min=1 max=1
+        w.extend_from_slice(&[0x07, 0x07, 0x01, 0x03, b'b', b'c', b'e', 0x00, 0x00]);
+        w.extend_from_slice(&[0x0A, (2 + body.len()) as u8, 0x01, body.len() as u8]);
+        w.extend_from_slice(&body);
+
+        let m = parse_module(&w).unwrap();
+        let t1 = compile_tier1(&w, &m, FuncIdx(0), CompileOptions::default()).unwrap();
+        let t2 = try_compile_tier2_regalloc(&w, &m, FuncIdx(0), CompileOptions::default()).unwrap();
+        assert!(
+            t2.machine_code_len < t1.machine_code_len,
+            "Tier-2 BCE ({}) should be smaller than Tier-1 ({})",
+            t2.machine_code_len,
+            t1.machine_code_len
+        );
+
+        let mem1 = LinearMemory::new(1, Some(1)).unwrap();
+        let mem2 = LinearMemory::new(1, Some(1)).unwrap();
+        let tbl = SimdUtfHelperTable::resolve();
+        let mut vmctx1 = VMContext::new(Some(&mem1), core::ptr::null_mut(), &tbl);
+        let mut vmctx2 = VMContext::new(Some(&mem2), core::ptr::null_mut(), &tbl);
+        let r1 = unsafe { invoke_jit_i64(t1.code.entry_ptr(), &mut vmctx1, 0, 0) }.unwrap();
+        let r2 = unsafe { invoke_jit_i64(t2.code.entry_ptr(), &mut vmctx2, 0, 0) }.unwrap();
         assert_eq!(r2 as i32, r1 as i32);
     }
 }

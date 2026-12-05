@@ -115,16 +115,29 @@ jobs:
           echo "Validating upstream sightglass noop benchmark..."
           "${SIGHTGLASS}" validate third_party/sightglass/benchmarks/noop/benchmark.wasm
 
-      - name: Benchmark & verify wasm-x32 suite with Sightglass
+      - name: Benchmark & verify wasm-x32 suite with Sightglass (Tier-2)
         shell: bash
         run: |
           set -euo pipefail
           SIGHTGLASS=third_party/sightglass/target/release/sightglass-cli
           "${SIGHTGLASS}" benchmark \
             --engine target/release/libwasm_x32_sightglass.so \
-            --name wasm-x32-tier1 \
+            --name wasm-x32-tier2 \
             --measure cycles \
             --iters 10 \
+            -- benchmarks/sightglass/wasm-x32.suite
+
+      - name: Automated Tier-1 vs Tier-2 Sightglass A/B comparison (full suite)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIGHTGLASS=third_party/sightglass/target/release/sightglass-cli
+          "${SIGHTGLASS}" benchmark \
+            --engine target/release/libwasm_x32_sightglass.so --engine-flags "tier1" --name wasm-x32-tier1 \
+            --engine target/release/libwasm_x32_sightglass.so --engine-flags "default" --name wasm-x32-tier2 \
+            --measure cycles \
+            --iters 10 \
+            --show-insignificant \
             -- benchmarks/sightglass/wasm-x32.suite
 
       - name: Differential A/B Sightglass benchmark (default vs poison-upper-bits)
@@ -147,7 +160,7 @@ jobs:
           SIGHTGLASS=third_party/sightglass/target/release/sightglass-cli
           "${SIGHTGLASS}" benchmark \
             --engine target/release/libwasm_x32_sightglass.so \
-            --name wasm-x32-tier1 \
+            --name wasm-x32-tier2 \
             --measure cycles \
             --iters 5 \
             --raw \

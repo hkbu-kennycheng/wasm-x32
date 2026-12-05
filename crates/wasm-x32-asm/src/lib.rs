@@ -505,6 +505,53 @@ impl Assembler {
         }
     }
 
+    pub fn and_ri32(&mut self, dst: Gpr, imm: i32) {
+        self.emit_rex(false, false, false, dst.hi());
+        if (-128..=127).contains(&imm) {
+            self.emit_u8(0x83);
+            self.emit_modrm(0b11, 4, dst.enc());
+            self.emit_u8(imm as i8 as u8);
+        } else {
+            self.emit_u8(0x81);
+            self.emit_modrm(0b11, 4, dst.enc());
+            self.emit_i32(imm);
+        }
+    }
+
+    pub fn or_ri32(&mut self, dst: Gpr, imm: i32) {
+        self.emit_rex(false, false, false, dst.hi());
+        if (-128..=127).contains(&imm) {
+            self.emit_u8(0x83);
+            self.emit_modrm(0b11, 1, dst.enc());
+            self.emit_u8(imm as i8 as u8);
+        } else {
+            self.emit_u8(0x81);
+            self.emit_modrm(0b11, 1, dst.enc());
+            self.emit_i32(imm);
+        }
+    }
+
+    pub fn shl_ri32(&mut self, dst: Gpr, imm: u8) {
+        self.emit_rex(false, false, false, dst.hi());
+        self.emit_u8(0xC1);
+        self.emit_modrm(0b11, 4, dst.enc());
+        self.emit_u8(imm & 31);
+    }
+
+    pub fn shr_ri64(&mut self, dst: Gpr, imm: u8) {
+        self.emit_rex(true, false, false, dst.hi());
+        self.emit_u8(0xC1);
+        self.emit_modrm(0b11, 5, dst.enc());
+        self.emit_u8(imm & 63);
+    }
+
+    pub fn rol_ri32(&mut self, dst: Gpr, imm: u8) {
+        self.emit_rex(false, false, false, dst.hi());
+        self.emit_u8(0xC1);
+        self.emit_modrm(0b11, 0, dst.enc());
+        self.emit_u8(imm & 31);
+    }
+
     pub fn cmp_rr32(&mut self, lhs: Gpr, rhs: Gpr) {
         self.emit_rex(false, rhs.hi(), false, lhs.hi());
         self.emit_u8(0x39);
@@ -1007,6 +1054,32 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(op);
         self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn movsd_rr(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_sd_rr(0x10, dst, src);
+    }
+
+    /// Scalar double SSE2 op with 8-byte f64 constant from RIP-relative constant pool
+    /// (e.g. `op = 0x10` movsd, `0x58` addsd, `0x5C` subsd, `0x59` mulsd, `0x5E` divsd).
+    pub fn sse_sd_const(&mut self, op: u8, dst: Xmm, bits: u64) {
+        self.emit_u8(0xF2);
+        self.emit_rex(false, dst.hi(), false, false);
+        self.emit_u8(0x0F);
+        self.emit_u8(op);
+        self.emit_modrm(0b00, dst.enc(), 0b101); // RIP-relative
+        let patch_offset = self.code.len();
+        self.emit_i32(0);
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&bits.to_le_bytes());
+        if let Some(entry) = self.const_pool.iter_mut().find(|e| e.bytes == bytes) {
+            entry.patch_offsets.push(patch_offset);
+        } else {
+            self.const_pool.push(ConstPoolEntry {
+                bytes,
+                patch_offsets: vec![patch_offset],
+            });
+        }
     }
 
     pub fn ucomiss(&mut self, a: Xmm, b: Xmm) {
