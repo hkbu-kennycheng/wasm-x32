@@ -550,7 +550,7 @@ mod tests {
                 let bytes = std::fs::read(&p).unwrap();
                 let m = parse_module(&bytes).unwrap_or_else(|e| panic!("parse {:?}: {}", p, e));
                 let entry_fn = find_entry_func(&m).unwrap();
-                let cf = compile_function(&bytes, &m, entry_fn, CompileOptions { poison_upper_bits: true })
+                let cf = compile_tier1(&bytes, &m, entry_fn, CompileOptions { poison_upper_bits: true })
                     .unwrap_or_else(|e| panic!("compile {:?}: {}", p, e));
                 let mem = m.memories.first().map(|mp| LinearMemory::new(mp.min_pages, mp.max_pages).unwrap());
                 let tbl = SimdUtfHelperTable::resolve();
