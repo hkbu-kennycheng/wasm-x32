@@ -384,9 +384,6 @@ impl<'a> T2Ctx<'a> {
     }
 
     fn alloc_xmm(&self, avoid: &[Xmm]) -> Result<Xmm, String> {
-        if self.xmm_depth > 0 {
-            return Err("mixed simd and scalar float xmm".into());
-        }
         const POOL: [Xmm; 6] = [
             Xmm::Xmm0,
             Xmm::Xmm1,
@@ -399,11 +396,15 @@ impl<'a> T2Ctx<'a> {
             if avoid.contains(&r) {
                 continue;
             }
-            if !self
+            let in_vstack = self
                 .vstack
                 .iter()
-                .any(|v| matches!(v, VVal::XmmF32(x) | VVal::XmmF64(x) if *x == r))
-            {
+                .any(|v| matches!(v, VVal::XmmF32(x) | VVal::XmmF64(x) if *x == r));
+            let in_simd = self
+                .simd_stack
+                .iter()
+                .any(|s| matches!(s, SimdVal::Xmm(x) if *x == r));
+            if !in_vstack && !in_simd {
                 return Ok(r);
             }
         }
@@ -2457,14 +2458,7 @@ fn emit_t2_body(
             // Inline hardware SSE2/SSE4.1 SIMD128 fast path with compile-time SIMD constant folding!
             0xFD => {
                 let simd_op = r.read_u32_leb()?;
-                let xreg = |d: u8| match d {
-                    0 => Xmm::Xmm0,
-                    1 => Xmm::Xmm1,
-                    2 => Xmm::Xmm2,
-                    3 => Xmm::Xmm3,
-                    4 => Xmm::Xmm4,
-                    _ => Xmm::Xmm5,
-                };
+
                 match simd_op {
                     0 => {
                         let align = r.read_u32_leb()?;
@@ -2495,7 +2489,7 @@ fn emit_t2_body(
                             ctx.a.jcc(Cond::A, ctx.trap_oob);
                             ctx.need_oob = true;
                         }
-                        let dst_x = xreg(ctx.xmm_depth);
+                        let dst_x = ctx.alloc_xmm(&[])?;
                         ctx.a.movdqu_load_idx(dst_x, Gpr::R14, idx_reg, offset as i32);
                         ctx.xmm_depth += 1;
                         ctx.simd_stack.push(SimdVal::Xmm(dst_x));
@@ -2516,7 +2510,7 @@ fn emit_t2_body(
                                 if ctx.xmm_depth >= 6 {
                                     return Err("xmm overflow".into());
                                 }
-                                let tmp = xreg(ctx.xmm_depth);
+                                let tmp = ctx.alloc_xmm(&[])?;
                                 ctx.a.movdqa_const(tmp, imm);
                                 tmp
                             }
@@ -2569,7 +2563,7 @@ fn emit_t2_body(
                                     Gpr::R11
                                 }
                             };
-                            let d = xreg(ctx.xmm_depth);
+                            let d = ctx.alloc_xmm(&[])?;
                             ctx.a.movd_xmm_gpr(d, g);
                             ctx.a.pshufd(d, d, 0x00);
                             ctx.xmm_depth += 1;
@@ -2596,7 +2590,7 @@ fn emit_t2_body(
                                 SimdVal::Xmm(x) => x,
                                 SimdVal::Const(imm) => {
                                     if ctx.xmm_depth >= 6 { return Err("xmm overflow".into()); }
-                                    let d = xreg(ctx.xmm_depth);
+                                    let d = ctx.alloc_xmm(&[])?;
                                     ctx.a.movdqa_const(d, imm);
                                     ctx.xmm_depth += 1;
                                     d
@@ -2605,8 +2599,7 @@ fn emit_t2_body(
                             let (rx, dec_rhs) = match rhs {
                                 SimdVal::Xmm(x) => (x, true),
                                 SimdVal::Const(imm) => {
-                                    if ctx.xmm_depth >= 6 { return Err("xmm overflow".into()); }
-                                    let d = xreg(ctx.xmm_depth);
+                                    let d = ctx.alloc_xmm(&[lx])?;
                                     ctx.a.movdqa_const(d, imm);
                                     (d, false)
                                 }
@@ -2636,7 +2629,7 @@ fn emit_t2_body(
                             if ctx.xmm_depth >= 6 {
                                 return Err("xmm overflow".into());
                             }
-                            let d = xreg(ctx.xmm_depth);
+                            let d = ctx.alloc_xmm(&[])?;
                             ctx.materialize_f64(v, d)?;
                             ctx.a.unpcklpd(d, d);
                             ctx.xmm_depth += 1;
@@ -2713,7 +2706,7 @@ fn emit_t2_body(
                                 SimdVal::Xmm(x) => x,
                                 SimdVal::Const(imm) => {
                                     if ctx.xmm_depth >= 6 { return Err("xmm overflow".into()); }
-                                    let d = xreg(ctx.xmm_depth);
+                                    let d = ctx.alloc_xmm(&[])?;
                                     ctx.a.movdqa_const(d, imm);
                                     ctx.xmm_depth += 1;
                                     d
@@ -2722,8 +2715,7 @@ fn emit_t2_body(
                             let (rx, dec_rhs) = match rhs {
                                 SimdVal::Xmm(x) => (x, true),
                                 SimdVal::Const(imm) => {
-                                    if ctx.xmm_depth >= 6 { return Err("xmm overflow".into()); }
-                                    let d = xreg(ctx.xmm_depth);
+                                    let d = ctx.alloc_xmm(&[lx])?;
                                     ctx.a.movdqa_const(d, imm);
                                     (d, false)
                                 }
@@ -2783,7 +2775,7 @@ fn emit_t2_body(
                                 SimdVal::Xmm(x) => x,
                                 SimdVal::Const(imm) => {
                                     if ctx.xmm_depth >= 6 { return Err("xmm overflow".into()); }
-                                    let d = xreg(ctx.xmm_depth);
+                                    let d = ctx.alloc_xmm(&[])?;
                                     ctx.a.movdqa_const(d, imm);
                                     ctx.xmm_depth += 1;
                                     d
@@ -2792,8 +2784,7 @@ fn emit_t2_body(
                             let (rx, dec_rhs) = match rhs {
                                 SimdVal::Xmm(x) => (x, true),
                                 SimdVal::Const(imm) => {
-                                    if ctx.xmm_depth >= 6 { return Err("xmm overflow".into()); }
-                                    let d = xreg(ctx.xmm_depth);
+                                    let d = ctx.alloc_xmm(&[lx])?;
                                     ctx.a.movdqa_const(d, imm);
                                     (d, false)
                                 }

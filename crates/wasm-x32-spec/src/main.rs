@@ -35,8 +35,8 @@ impl SpecInstance {
         registered_funcs: &HashMap<(String, String), (usize, u64)>,
     ) -> Result<Self, String> {
         let module = parse_module(&wasm).map_err(|e| format!("parse_module: {}", e))?;
-        if module.start_func.is_some() || module.memories.len() > 1 {
-            return Err("unsupported module start/multi-memory".into());
+        if module.memories.len() > 1 {
+            return Err("unsupported multi-memory".into());
         }
         let mut imported_func_ptrs: Vec<usize> = Vec::new();
         for imp in &module.imports {
@@ -175,7 +175,7 @@ impl SpecInstance {
         if !func_refs.is_empty() {
             vmctx.func_refs_ptr = func_refs.as_ptr() as usize;
         }
-        Ok(Self {
+        let mut inst = Self {
             wasm,
             module,
             exports,
@@ -189,7 +189,20 @@ impl SpecInstance {
             _simdutf: simdutf,
             vmctx,
             tainted: false,
-        })
+        };
+        if let Some(start_fi) = inst.module.start_func {
+            if !inst.all_callees_ready(start_fi.0) {
+                return Err("start func not ready".into());
+            }
+            let ptr = inst._func_refs.get(start_fi.0 as usize).copied().unwrap_or(0);
+            if ptr == 0 {
+                return Err("start func uncompiled".into());
+            }
+            if let Err(trap) = unsafe { invoke_jit_args(ptr, &mut inst.vmctx, &[]) } {
+                return Err(format!("start trap: {:?}", trap));
+            }
+        }
+        Ok(inst)
     }
 
     fn has_mutable_state(&self) -> bool {
@@ -446,6 +459,24 @@ fn run_wast_file(path: &Path) -> FileStats {
     let mut current: Option<SpecInstance> = None;
     let mut named: HashMap<String, SpecInstance> = HashMap::new();
     let mut registered_funcs: HashMap<(String, String), (usize, u64)> = HashMap::new();
+    {
+        extern "C" fn spectest_noop() {}
+        let p = spectest_noop as *const () as usize;
+        use wasm_x32_frontend::FuncType;
+        let specs: [(&str, Vec<ValType>); 7] = [
+            ("print", vec![]),
+            ("print_i32", vec![ValType::I32]),
+            ("print_i64", vec![ValType::I64]),
+            ("print_f32", vec![ValType::F32]),
+            ("print_f64", vec![ValType::F64]),
+            ("print_i32_f32", vec![ValType::I32, ValType::F32]),
+            ("print_f64_f64", vec![ValType::F64, ValType::F64]),
+        ];
+        for (fname, params) in specs {
+            let h = FuncType { params, results: vec![] }.canonical_hash();
+            registered_funcs.insert(("spectest".to_string(), fname.to_string()), (p, h));
+        }
+    }
     let mut _kept_instances: Vec<SpecInstance> = Vec::new();
 
     for directive in wast.directives {
@@ -659,7 +690,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                 if let WastExecute::Wat(mut wat) = exec {
                     if let Ok(bytes) = wat.encode() {
                         match SpecInstance::from_wasm(bytes, &registered_funcs) {
-                            Err(e) if e.contains("out of bounds") => {
+                            Err(e) if e.contains("out of bounds") || e.contains("start trap:") => {
                                 stats.passed += 1;
                                 continue;
                             }
