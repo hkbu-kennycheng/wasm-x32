@@ -2623,6 +2623,124 @@ fn emit_t2_body(
                             ctx.simd_stack.push(SimdVal::Xmm(lx));
                         }
                     }
+                    20 => {
+                        // f64x2.splat
+                        let v = ctx.vstack.pop().ok_or("f64x2.splat underflow")?;
+                        if let VVal::ConstF64(bits) = v {
+                            let b = bits.to_le_bytes();
+                            let mut out = [0u8; 16];
+                            out[0..8].copy_from_slice(&b);
+                            out[8..16].copy_from_slice(&b);
+                            ctx.simd_stack.push(SimdVal::Const(out));
+                        } else {
+                            if ctx.xmm_depth >= 6 {
+                                return Err("xmm overflow".into());
+                            }
+                            let d = xreg(ctx.xmm_depth);
+                            ctx.materialize_f64(v, d)?;
+                            ctx.a.unpcklpd(d, d);
+                            ctx.xmm_depth += 1;
+                            ctx.simd_stack.push(SimdVal::Xmm(d));
+                        }
+                    }
+                    34 => {
+                        // f64x2.extract_lane 0..=1
+                        let lane = r.read_u8()?;
+                        if lane > 1 {
+                            return Err("f64x2 lane".into());
+                        }
+                        let sv = ctx.simd_stack.pop().ok_or("simd underflow")?;
+                        match sv {
+                            SimdVal::Const(imm) => {
+                                let off = (lane as usize) * 8;
+                                let bits = u64::from_le_bytes(imm[off..off + 8].try_into().unwrap());
+                                ctx.vstack.push(VVal::ConstF64(bits));
+                            }
+                            SimdVal::Xmm(x) => {
+                                ctx.xmm_depth -= 1;
+                                if lane == 1 {
+                                    ctx.a.unpckhpd(x, x);
+                                }
+                                let dst = ctx.alloc_xmm(&[])?;
+                                if dst != x {
+                                    ctx.a.movsd_rr(dst, x);
+                                }
+                                ctx.vstack.push(VVal::XmmF64(dst));
+                            }
+                        }
+                    }
+                    239 => {
+                        // f64x2.sqrt (sqrtpd)
+                        let sv = ctx.simd_stack.pop().ok_or("simd underflow")?;
+                        match sv {
+                            SimdVal::Const(imm) => {
+                                let mut out = [0u8; 16];
+                                for lane in 0..2 {
+                                    let off = lane * 8;
+                                    let x = f64::from_le_bytes(imm[off..off + 8].try_into().unwrap());
+                                    out[off..off + 8].copy_from_slice(&x.sqrt().to_le_bytes());
+                                }
+                                ctx.simd_stack.push(SimdVal::Const(out));
+                            }
+                            SimdVal::Xmm(x) => {
+                                ctx.a.sqrtpd(x, x);
+                                ctx.simd_stack.push(SimdVal::Xmm(x));
+                            }
+                        }
+                    }
+                    240 | 241 | 242 | 243 => {
+                        // f64x2.add (240), sub (241), mul (242), div (243)
+                        let rhs = ctx.simd_stack.pop().ok_or("simd underflow")?;
+                        let lhs = ctx.simd_stack.pop().ok_or("simd underflow")?;
+                        if let (SimdVal::Const(a), SimdVal::Const(b)) = (lhs, rhs) {
+                            let mut out = [0u8; 16];
+                            for lane in 0..2 {
+                                let off = lane * 8;
+                                let x = f64::from_le_bytes(a[off..off + 8].try_into().unwrap());
+                                let y = f64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+                                let res = match simd_op {
+                                    240 => x + y,
+                                    241 => x - y,
+                                    242 => x * y,
+                                    243 => x / y,
+                                    _ => unreachable!(),
+                                };
+                                out[off..off + 8].copy_from_slice(&res.to_le_bytes());
+                            }
+                            ctx.simd_stack.push(SimdVal::Const(out));
+                        } else {
+                            let lx = match lhs {
+                                SimdVal::Xmm(x) => x,
+                                SimdVal::Const(imm) => {
+                                    if ctx.xmm_depth >= 6 { return Err("xmm overflow".into()); }
+                                    let d = xreg(ctx.xmm_depth);
+                                    ctx.a.movdqa_const(d, imm);
+                                    ctx.xmm_depth += 1;
+                                    d
+                                }
+                            };
+                            let (rx, dec_rhs) = match rhs {
+                                SimdVal::Xmm(x) => (x, true),
+                                SimdVal::Const(imm) => {
+                                    if ctx.xmm_depth >= 6 { return Err("xmm overflow".into()); }
+                                    let d = xreg(ctx.xmm_depth);
+                                    ctx.a.movdqa_const(d, imm);
+                                    (d, false)
+                                }
+                            };
+                            match simd_op {
+                                240 => ctx.a.addpd(lx, rx),
+                                241 => ctx.a.subpd(lx, rx),
+                                242 => ctx.a.mulpd(lx, rx),
+                                243 => ctx.a.divpd(lx, rx),
+                                _ => unreachable!(),
+                            }
+                            if dec_rhs {
+                                ctx.xmm_depth -= 1;
+                            }
+                            ctx.simd_stack.push(SimdVal::Xmm(lx));
+                        }
+                    }
                     174 | 177 | 181 | 228 | 230 => {
                         let rhs = ctx.simd_stack.pop().ok_or("simd underflow")?;
                         let lhs = ctx.simd_stack.pop().ok_or("simd underflow")?;

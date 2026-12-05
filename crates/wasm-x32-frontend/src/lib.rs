@@ -364,6 +364,26 @@ impl<'a> Reader<'a> {
         }
     }
 
+    fn read_val_type(&mut self) -> Result<ValType, DecodeError> {
+        let b = self.read_u8()?;
+        if b == 0x63 || b == 0x64 {
+            let _ht = self.read_i64_leb()?;
+            Ok(ValType::FuncRef)
+        } else {
+            ValType::from_byte(b)
+        }
+    }
+
+    fn read_ref_type_byte(&mut self) -> Result<u8, DecodeError> {
+        let b = self.read_u8()?;
+        if b == 0x63 || b == 0x64 {
+            let _ht = self.read_i64_leb()?;
+            Ok(0x70)
+        } else {
+            Ok(b)
+        }
+    }
+
     fn read_limits(&mut self) -> Result<(u32, Option<u32>), DecodeError> {
         let (min, max, _is64) = self.read_limits_ex()?;
         Ok((min, max))
@@ -507,12 +527,12 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                     let n_params = sr.read_u32_leb()?;
                     let mut params = Vec::with_capacity(n_params as usize);
                     for _ in 0..n_params {
-                        params.push(ValType::from_byte(sr.read_u8()?)?);
+                        params.push(sr.read_val_type()?);
                     }
                     let n_results = sr.read_u32_leb()?;
                     let mut results = Vec::with_capacity(n_results as usize);
                     for _ in 0..n_results {
-                        results.push(ValType::from_byte(sr.read_u8()?)?);
+                        results.push(sr.read_val_type()?);
                     }
                     info.types.push(FuncType { params, results });
                 }
@@ -531,7 +551,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             ImportKind::Func(TypeIdx(sr.read_u32_leb()?))
                         }
                         0x01 => {
-                            let _elem = sr.read_u8()?;
+                            let _elem = sr.read_ref_type_byte()?;
                             let (min, max) = sr.read_limits()?;
                             ImportKind::Table { min, max }
                         }
@@ -547,7 +567,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             ImportKind::Memory(plan)
                         }
                         0x03 => {
-                            let val_type = ValType::from_byte(sr.read_u8()?)?;
+                            let val_type = sr.read_val_type()?;
                             let mutable = sr.read_u8()? != 0;
                             ImportKind::Global { val_type, mutable }
                         }
@@ -572,7 +592,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                 // Table section
                 let count = sr.read_u32_leb()?;
                 for _ in 0..count {
-                    let elem_type = sr.read_u8()?;
+                    let elem_type = sr.read_ref_type_byte()?;
                     let (min, max) = sr.read_limits()?;
                     info.tables.push(TablePlan { min, max, elem_type });
                 }
@@ -603,7 +623,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                 // Global section
                 let count = sr.read_u32_leb()?;
                 for _ in 0..count {
-                    let val_type = ValType::from_byte(sr.read_u8()?)?;
+                    let val_type = sr.read_val_type()?;
                     let mutable = sr.read_u8()? != 0;
                     let init_op = sr.read_u8()?;
                     let init_i64 = match init_op {
@@ -611,6 +631,8 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         0x42 => sr.read_i64_leb()?,
                         0x43 => u32::from_le_bytes(sr.read_bytes(4)?.try_into().unwrap()) as i64,
                         0x44 => i64::from_le_bytes(sr.read_bytes(8)?.try_into().unwrap()),
+                        0xD0 => { let _ = sr.read_i64_leb()?; -1i64 }
+                        0xD2 => sr.read_u32_leb()? as i64,
                         other => return Err(DecodeError::InvalidTypeTag(other)),
                     };
                     let end_op = sr.read_u8()?;
@@ -657,7 +679,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                     match flags {
                         0 => {
                             let op = sr.read_u8()?;
-                            if op != 0x41 { return Err(DecodeError::InvalidTypeTag(op)); }
+                            if op != 0x41 && op != 0x42 { return Err(DecodeError::InvalidTypeTag(op)); }
                             let offset = sr.read_i64_leb()? as u32;
                             let end_op = sr.read_u8()?;
                             if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
@@ -686,7 +708,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         2 => {
                             let table_idx = sr.read_u32_leb()?;
                             let op = sr.read_u8()?;
-                            if op != 0x41 { return Err(DecodeError::InvalidTypeTag(op)); }
+                            if op != 0x41 && op != 0x42 { return Err(DecodeError::InvalidTypeTag(op)); }
                             let offset = sr.read_i64_leb()? as u32;
                             let end_op = sr.read_u8()?;
                             if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
@@ -706,7 +728,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             let table_idx = if flags == 6 { sr.read_u32_leb()? } else { 0 };
                             let offset = if !is_passive {
                                 let op = sr.read_u8()?;
-                                if op != 0x41 { return Err(DecodeError::InvalidTypeTag(op)); }
+                                if op != 0x41 && op != 0x42 { return Err(DecodeError::InvalidTypeTag(op)); }
                                 let off = sr.read_i64_leb()? as u32;
                                 let end_op = sr.read_u8()?;
                                 if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
@@ -715,7 +737,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                                 0
                             };
                             if flags != 4 {
-                                let _reftype = sr.read_u8()?;
+                                let _reftype = sr.read_ref_type_byte()?;
                             }
                             let n = sr.read_u32_leb()?;
                             let mut funcs = Vec::with_capacity(n as usize);
@@ -729,7 +751,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                                         funcs.push(fi);
                                     }
                                     0xD0 => {
-                                        let _ht = sr.read_u8()?;
+                                        let _ht = sr.read_i64_leb()?;
                                         let end_op = sr.read_u8()?;
                                         if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
                                         funcs.push(u32::MAX);

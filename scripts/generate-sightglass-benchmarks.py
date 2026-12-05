@@ -628,6 +628,62 @@ def gen_simd_i32x4_mem():
     return build_module(bytes(body), with_memory=True), to_i32(acc)
 
 
+
+
+def gen_simd_f64x2_mem():
+    """Vectorized 2-wide f64x2 memory kernel using v128.load/store (BCE) + mulpd + addpd + sqrtpd."""
+    n = 50_000
+    body = bytearray()
+    # Locals: group 0: 1 x i32 (local 0 = i), group 1: 1 x f64 (local 1 = acc)
+    body += b"\x02\x01\x7f\x01\x7c"
+    # Pre-seed 256 x 16B f64x2 vectors in linear memory (4 KiB) BEFORE bench::start
+    body += b"\x02\x40\x03\x40"
+    body += b"\x20\x00\x41" + sleb128(256) + b"\x4f\x0d\x01"
+    body += b"\x20\x00\x41\x04\x74"  # i << 4
+    body += b"\xfd\x0c" + struct.pack("<2d", 4.0, 9.0)
+    body += b"\xfd\x0b\x04\x00"  # v128.store
+    body += b"\x20\x00\x41\x01\x6a\x21\x00"
+    body += b"\x0c\x00\x0b\x0b"
+    body += b"\x41\x00\x21\x00"
+
+    body += b"\x10\x00"  # call bench::start
+    body += b"\x02\x40\x03\x40"
+    body += b"\x20\x00\x41" + sleb128(n) + b"\x4f\x0d\x01"
+    # addr = (i & 0xFF) << 4
+    # v = f64x2.sqrt(f64x2.add(f64x2.mul(v128.load(addr), [1.0, 1.0]), [2.0, 3.0]))
+    # v128.store(addr, v)
+    body += b"\x20\x00\x41" + sleb128(0xFF) + b"\x71\x41\x04\x74"
+    body += b"\x20\x00\x41" + sleb128(0xFF) + b"\x71\x41\x04\x74"
+    body += b"\xfd\x00\x04\x00"  # v128.load
+    body += b"\xfd\x0c" + struct.pack("<2d", 1.0, 1.0)
+    body += b"\xfd" + uleb128(242)  # f64x2.mul
+    body += b"\xfd\x0c" + struct.pack("<2d", 2.0, 3.0)
+    body += b"\xfd" + uleb128(240)  # f64x2.add
+    body += b"\xfd" + uleb128(239)  # f64x2.sqrt
+    body += b"\xfd\x0b\x04\x00"  # v128.store
+    # acc = acc + f64x2.extract_lane 0 (v128.load(addr)) + f64x2.extract_lane 1 (v128.load(addr))
+    body += b"\x20\x01"
+    body += b"\x20\x00\x41" + sleb128(0xFF) + b"\x71\x41\x04\x74"
+    body += b"\xfd\x00\x04\x00\xfd\x22\x00\xa0"
+    body += b"\x20\x00\x41" + sleb128(0xFF) + b"\x71\x41\x04\x74"
+    body += b"\xfd\x00\x04\x00\xfd\x22\x01\xa0"
+    body += b"\x21\x01"
+    body += b"\x20\x00\x41\x01\x6a\x21\x00"
+    body += b"\x0c\x00\x0b\x0b"
+    body += b"\x10\x01"  # call bench::end
+    body += b"\x20\x01\xaa\x0b"  # i32.trunc_f64_s(acc)
+
+    lanes = [[4.0, 9.0] for _ in range(256)]
+    acc = 0.0
+    for i in range(n):
+        idx = i & 0xFF
+        x0 = math.sqrt(lanes[idx][0] * 1.0 + 2.0)
+        x1 = math.sqrt(lanes[idx][1] * 1.0 + 3.0)
+        lanes[idx] = [x0, x1]
+        acc = (acc + x0) + x1
+    return build_module(bytes(body), with_memory=True), int(acc)
+
+
 def main():
     out_dir = Path("benchmarks/sightglass")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -643,6 +699,7 @@ def main():
         ("simd-f32x4-mem", gen_simd_f32x4_mem),
         ("tail-call-fmix", gen_tail_call_fmix),
         ("simd-i32x4-mem", gen_simd_i32x4_mem),
+        ("simd-f64x2-mem", gen_simd_f64x2_mem),
     ]
     suite_lines = [
         "# Sightglass benchmark suite for wasm-x32 (Wasm 2.0 + SIMD)",

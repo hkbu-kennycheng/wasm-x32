@@ -462,6 +462,10 @@ pub fn compile_function(
             0x7B => ValType::V128,
             0x70 => ValType::FuncRef,
             0x6F => ValType::ExternRef,
+            0x63 | 0x64 => {
+                let _ = r.read_i64_leb()?;
+                ValType::FuncRef
+            }
             other => return Err(format!("unsupported local valtype 0x{:02X}", other)),
         };
         for _ in 0..count {

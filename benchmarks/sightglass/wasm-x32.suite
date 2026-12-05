@@ -10,3 +10,4 @@ lz-rle-scan.wasm
 simd-f32x4-mem.wasm
 tail-call-fmix.wasm
 simd-i32x4-mem.wasm
+simd-f64x2-mem.wasm

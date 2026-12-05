@@ -17,6 +17,7 @@ struct SpecInstance {
     wasm: Vec<u8>,
     module: ModuleInfo,
     exports: HashMap<String, FuncIdx>,
+    global_exports: HashMap<String, u32>,
     compiled: HashMap<u32, Result<CompiledFunction, String>>,
     _func_refs: Vec<usize>,
     _tables: Box<RuntimeTables>,
@@ -57,9 +58,16 @@ impl SpecInstance {
             }
         }
         let mut exports = HashMap::new();
+        let mut global_exports = HashMap::new();
         for exp in &module.exports {
-            if let ExportKind::Func(idx) = exp.kind {
-                exports.insert(module.name(exp.name).to_string(), idx);
+            match exp.kind {
+                ExportKind::Func(idx) => {
+                    exports.insert(module.name(exp.name).to_string(), idx);
+                }
+                ExportKind::Global(idx) => {
+                    global_exports.insert(module.name(exp.name).to_string(), idx);
+                }
+                _ => {}
             }
         }
         let mut memory = if let Some(plan) = module.memories.first() {
@@ -171,6 +179,7 @@ impl SpecInstance {
             wasm,
             module,
             exports,
+            global_exports,
             compiled,
             _func_refs: func_refs,
             _tables: rt_tables,
@@ -510,6 +519,34 @@ fn run_wast_file(path: &Path) -> FileStats {
                 }
             }
             WastDirective::AssertReturn { span, exec, results } => {
+                if let WastExecute::Get { module: mod_id, global: gname, .. } = exec {
+                    let inst_opt = match mod_id {
+                        Some(id) => named.get(id.name()),
+                        None => current.as_ref(),
+                    };
+                    if let Some(inst) = inst_opt {
+                        if !inst.tainted && results.len() == 1 {
+                            if let Some(&gidx) = inst.global_exports.get(gname) {
+                                if let Some(&val) = inst._globals.get(gidx as usize) {
+                                    match check_result(val, &results[0]) {
+                                        Some(Ok(())) => { stats.passed += 1; continue; }
+                                        None => { stats.skipped += 1; continue; }
+                                        Some(Err(e)) => {
+                                            let (line, _) = span.linecol_in(&src);
+                                            stats.failed += 1;
+                                            if stats.failures.len() < 10 {
+                                                stats.failures.push(format!("line {}: get \"{}\": {}", line + 1, gname, e));
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    stats.skipped += 1;
+                    continue;
+                }
                 let WastExecute::Invoke(invoke) = exec else {
                     stats.skipped += 1;
                     continue;
@@ -619,6 +656,24 @@ fn run_wast_file(path: &Path) -> FileStats {
                 }
             }
             WastDirective::AssertTrap { span, exec, message } => {
+                if let WastExecute::Wat(mut wat) = exec {
+                    if let Ok(bytes) = wat.encode() {
+                        match SpecInstance::from_wasm(bytes, &registered_funcs) {
+                            Err(e) if e.contains("out of bounds") => {
+                                stats.passed += 1;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    for inst in named.values_mut() {
+                        if inst.has_mutable_state() {
+                            inst.tainted = true;
+                        }
+                    }
+                    stats.skipped += 1;
+                    continue;
+                }
                 let WastExecute::Invoke(invoke) = exec else {
                     for inst in named.values_mut() {
                         if inst.has_mutable_state() {
@@ -714,6 +769,26 @@ fn run_wast_file(path: &Path) -> FileStats {
                         }
                     }
                 }
+            }
+            WastDirective::AssertUnlinkable { mut module, .. } => {
+                if let Ok(bytes) = module.encode() {
+                    let mut validator =
+                        wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::WASM3);
+                    if validator.validate_all(&bytes).is_ok() {
+                        match SpecInstance::from_wasm(bytes, &registered_funcs) {
+                            Err(e)
+                                if e.contains("unresolved")
+                                    || e.contains("mismatch")
+                                    || e.contains("out of bounds") =>
+                            {
+                                stats.passed += 1;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                stats.skipped += 1;
             }
             _ => {
                 stats.skipped += 1;

@@ -885,6 +885,62 @@ impl Assembler {
         self.emit_modrm(0b11, dst.enc(), src.enc());
     }
 
+    pub fn addpd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x58);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn subpd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5C);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn mulpd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x59);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn divpd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5E);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn sqrtpd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x51);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn unpcklpd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x14);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
+    pub fn unpckhpd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_u8(0x66);
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x15);
+        self.emit_modrm(0b11, dst.enc(), src.enc());
+    }
+
     /// `movd r32, xmm` (extract lane 0 i32)
     pub fn movd_gpr_xmm(&mut self, dst: Gpr, src: Xmm) {
         self.emit_u8(0x66);
