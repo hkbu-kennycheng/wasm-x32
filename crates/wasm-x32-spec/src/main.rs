@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use wasm_x32_baseline::{compile_function, CompileOptions, CompiledFunction};
 use wasm_x32_frontend::{parse_module, ExportKind, FuncIdx, ModuleInfo, ValType};
-use wasm_x32_runtime::{invoke_jit_i64, LinearMemory, VMContext};
+use wasm_x32_runtime::{invoke_jit_args, LinearMemory, VMContext};
 use wasm_x32_simdutf::SimdUtfHelperTable;
 use wast::core::{NanPattern, WastArgCore, WastRetCore};
 use wast::parser::{self, ParseBuffer};
@@ -18,6 +18,7 @@ struct SpecInstance {
     module: ModuleInfo,
     exports: HashMap<String, FuncIdx>,
     compiled: HashMap<u32, Result<CompiledFunction, String>>,
+    _func_refs: Vec<usize>,
     _memory: Option<LinearMemory>,
     _globals: Vec<i64>,
     _simdutf: Box<SimdUtfHelperTable>,
@@ -60,13 +61,35 @@ impl SpecInstance {
         } else {
             globals.as_mut_ptr()
         };
+        let total_funcs = module.num_imported_funcs as usize + module.bodies.len();
+        let mut func_refs = vec![0usize; total_funcs];
+        let mut compiled = HashMap::new();
+        for local_i in 0..module.bodies.len() {
+            let fi = module.num_imported_funcs + local_i as u32;
+            let res = compile_function(
+                &wasm,
+                &module,
+                FuncIdx(fi),
+                CompileOptions {
+                    poison_upper_bits: true,
+                },
+            );
+            if let Ok(ref cf) = res {
+                func_refs[fi as usize] = cf.code.entry_ptr();
+            }
+            compiled.insert(fi, res);
+        }
         let simdutf = Box::new(SimdUtfHelperTable::resolve());
-        let vmctx = VMContext::new(memory.as_ref(), globals_ptr, &*simdutf);
+        let mut vmctx = VMContext::new(memory.as_ref(), globals_ptr, &*simdutf);
+        if !func_refs.is_empty() {
+            vmctx.func_refs_ptr = func_refs.as_ptr() as usize;
+        }
         Ok(Self {
             wasm,
             module,
             exports,
-            compiled: HashMap::new(),
+            compiled,
+            _func_refs: func_refs,
             _memory: memory,
             _globals: globals,
             _simdutf: simdutf,
@@ -79,11 +102,27 @@ impl SpecInstance {
         self._memory.is_some() || self.module.globals.iter().any(|g| g.mutable)
     }
 
+    fn all_callees_ready(&self, root: u32) -> bool {
+        let mut visited = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(fi) = stack.pop() {
+            if !visited.insert(fi) {
+                continue;
+            }
+            match self.compiled.get(&fi) {
+                Some(Ok(cf)) => {
+                    for &c in &cf.callees {
+                        stack.push(c);
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     fn invoke(&mut self, name: &str, args: &[WastArg<'_>]) -> InvokeOutcome {
         if self.tainted {
-            return InvokeOutcome::Skipped;
-        }
-        if args.len() > 2 {
             return InvokeOutcome::Skipped;
         }
         let Some(&func_idx) = self.exports.get(name) else {
@@ -95,35 +134,27 @@ impl SpecInstance {
         if ftype.results.len() > 1 {
             return InvokeOutcome::Skipped;
         }
-        let mut raw_args = [0i64; 2];
-        for (i, a) in args.iter().enumerate() {
+        let mut raw_args = Vec::with_capacity(args.len());
+        for a in args {
             match a {
-                WastArg::Core(WastArgCore::I32(v)) => raw_args[i] = *v as u32 as i64,
-                WastArg::Core(WastArgCore::I64(v)) => raw_args[i] = *v,
-                WastArg::Core(WastArgCore::F32(f)) => raw_args[i] = f.bits as i64,
-                WastArg::Core(WastArgCore::F64(f)) => raw_args[i] = f.bits as i64,
+                WastArg::Core(WastArgCore::I32(v)) => raw_args.push(*v as u32 as i64),
+                WastArg::Core(WastArgCore::I64(v)) => raw_args.push(*v),
+                WastArg::Core(WastArgCore::F32(f)) => raw_args.push(f.bits as i64),
+                WastArg::Core(WastArgCore::F64(f)) => raw_args.push(f.bits as i64),
                 _ => return InvokeOutcome::Skipped,
             }
         }
 
-        if !self.compiled.contains_key(&func_idx.0) {
-            let res = compile_function(
-                &self.wasm,
-                &self.module,
-                func_idx,
-                CompileOptions {
-                    poison_upper_bits: true,
-                },
-            );
-            self.compiled.insert(func_idx.0, res);
+        if !self.all_callees_ready(func_idx.0) {
+            return InvokeOutcome::Skipped;
         }
-        let entry_ptr = match self.compiled.get(&func_idx.0).unwrap() {
-            Ok(cf) => cf.code.entry_ptr(),
-            Err(_) => return InvokeOutcome::Skipped,
+        let entry_ptr = match self.compiled.get(&func_idx.0) {
+            Some(Ok(cf)) => cf.code.entry_ptr(),
+            _ => return InvokeOutcome::Skipped,
         };
 
         let result_ty = ftype.results.first().copied();
-        match unsafe { invoke_jit_i64(entry_ptr, &mut self.vmctx, raw_args[0], raw_args[1]) } {
+        match unsafe { invoke_jit_args(entry_ptr, &mut self.vmctx, &raw_args) } {
             Ok(val) => InvokeOutcome::Ok(val, result_ty),
             Err(trap) => InvokeOutcome::Trap(format!("{:?}", trap)),
         }

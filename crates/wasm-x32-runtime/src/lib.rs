@@ -528,6 +528,9 @@ impl VMContext {
     pub const OFF_STACK_LIMIT: i32 = offset_of!(VMContext, stack_limit) as i32;
     pub const OFF_FUEL_COUNTER: i32 = offset_of!(VMContext, fuel_counter) as i32;
     pub const OFF_GLOBALS_PTR: i32 = offset_of!(VMContext, globals_ptr) as i32;
+    pub const OFF_MEMORIES_PTR: i32 = offset_of!(VMContext, memories_ptr) as i32;
+    pub const OFF_FUNC_REFS_PTR: i32 = offset_of!(VMContext, func_refs_ptr) as i32;
+    pub const OFF_HOST_HELPERS_PTR: i32 = offset_of!(VMContext, host_helpers_ptr) as i32;
     pub const OFF_SIMDUTF_TABLE_PTR: i32 = offset_of!(VMContext, simdutf_table_ptr) as i32;
 
     pub fn new(
@@ -730,6 +733,74 @@ global_asm!(
     "pop rbp",
     "ret",
 
+    ".global enter_wasm_trampoline_args",
+    ".type enter_wasm_trampoline_args, @function",
+    "enter_wasm_trampoline_args:",
+    "push rbp",
+    "mov rbp, rsp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "push r9",
+    "mov [r8 + 0], rbx",
+    "mov [r8 + 8], rbp",
+    "mov [r8 + 16], r12",
+    "mov [r8 + 24], r13",
+    "mov [r8 + 32], r14",
+    "mov [r8 + 40], r15",
+    "mov [r8 + 48], rsp",
+    "lea rax, [rip + .Ltrap_land_args64]",
+    "mov [r8 + 56], rax",
+    "mov r12, rsi",
+    "mov r14, [r12 + {off_base}]",
+    "mov r15, [r12 + {off_len}]",
+    "mov r13, rsp",
+    "mov rax, rdi",
+    "mov r10, rdx",
+    "mov r11, rcx",
+    "cmp r11, 2",
+    "jbe 2f",
+    "mov rcx, r11",
+    "1:",
+    "dec rcx",
+    "push qword ptr [r10 + rcx * 8]",
+    "cmp rcx, 2",
+    "ja 1b",
+    "2:",
+    "xor edi, edi",
+    "xor esi, esi",
+    "cmp r11, 1",
+    "jb 3f",
+    "mov rdi, [r10]",
+    "cmp r11, 2",
+    "jb 3f",
+    "mov rsi, [r10 + 8]",
+    "3:",
+    "call rax",
+    "mov rsp, r13",
+    "pop r9",
+    "mov [r9], rax",
+    "xor eax, eax",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+    ".Ltrap_land_args64:",
+    "pop r9",
+    "mov eax, 1",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+
     ".global trap_resume_trampoline",
     ".type trap_resume_trampoline, @function",
     "trap_resume_trampoline:",
@@ -809,6 +880,74 @@ global_asm!(
     "pop rbp",
     "ret",
 
+    ".global enter_wasm_trampoline_args",
+    ".type enter_wasm_trampoline_args, @function",
+    "enter_wasm_trampoline_args:",
+    "push rbp",
+    "mov rbp, rsp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "push r9",
+    "mov [r8 + 0], rbx",
+    "mov [r8 + 8], rbp",
+    "mov [r8 + 16], r12",
+    "mov [r8 + 24], r13",
+    "mov [r8 + 32], r14",
+    "mov [r8 + 40], r15",
+    "mov [r8 + 48], rsp",
+    "lea rax, [rip + .Ltrap_land_args32]",
+    "mov [r8 + 56], rax",
+    "mov r12, rsi",
+    "mov r14d, dword ptr [r12 + {off_base}]",
+    "mov r15d, dword ptr [r12 + {off_len}]",
+    "mov r13, rsp",
+    "mov eax, edi",
+    "mov r10d, edx",
+    "mov r11d, ecx",
+    "cmp r11, 2",
+    "jbe 2f",
+    "mov rcx, r11",
+    "1:",
+    "dec rcx",
+    "push qword ptr [r10 + rcx * 8]",
+    "cmp rcx, 2",
+    "ja 1b",
+    "2:",
+    "xor edi, edi",
+    "xor esi, esi",
+    "cmp r11, 1",
+    "jb 3f",
+    "mov rdi, [r10]",
+    "cmp r11, 2",
+    "jb 3f",
+    "mov rsi, [r10 + 8]",
+    "3:",
+    "call rax",
+    "mov rsp, r13",
+    "pop r9",
+    "mov [r9], rax",
+    "xor eax, eax",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+    ".Ltrap_land_args32:",
+    "pop r9",
+    "mov eax, 1",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+
     ".global trap_resume_trampoline",
     ".type trap_resume_trampoline, @function",
     "trap_resume_trampoline:",
@@ -835,7 +974,49 @@ extern "C" {
         jmp_buf: *mut TrapJumpBuf,
         out_res: *mut i64,
     ) -> i32;
+    fn enter_wasm_trampoline_args(
+        entry_fn: usize,
+        vmctx: *mut VMContext,
+        args_ptr: *const i64,
+        args_len: usize,
+        jmp_buf: *mut TrapJumpBuf,
+        out_res: *mut i64,
+    ) -> i32;
     fn trap_resume_trampoline();
+}
+
+/// Execute a JIT-compiled Wasm function with an arbitrary slice of scalar `i64`-encoded arguments.
+pub unsafe fn invoke_jit_args(
+    entry_ptr: usize,
+    vmctx: &mut VMContext,
+    args: &[i64],
+) -> Result<i64, TrapCode> {
+    install_signal_handlers();
+    let mut jmp_buf = TrapJumpBuf::default();
+    let mut out_res: i64 = 0;
+
+    TLS_JMP_BUF.with(|p| p.set(&mut jmp_buf as *mut TrapJumpBuf));
+    TLS_TRAP_CODE.with(|c| c.set(0));
+    TLS_TRAP_ACTIVE.with(|a| a.set(true));
+
+    let trapped = enter_wasm_trampoline_args(
+        entry_ptr,
+        vmctx as *mut VMContext,
+        args.as_ptr(),
+        args.len(),
+        &mut jmp_buf as *mut TrapJumpBuf,
+        &mut out_res as *mut i64,
+    );
+
+    TLS_TRAP_ACTIVE.with(|a| a.set(false));
+    TLS_JMP_BUF.with(|p| p.set(core::ptr::null_mut()));
+
+    if trapped != 0 {
+        let code = TLS_TRAP_CODE.with(|c| c.get());
+        Err(TrapCode::from_u8(code).unwrap_or(TrapCode::Unreachable))
+    } else {
+        Ok(out_res)
+    }
 }
 
 /// Execute a JIT-compiled Wasm function with full signal-trap recovery (`SIGSEGV`/`SIGFPE`/`SIGILL`).

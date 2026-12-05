@@ -295,6 +295,7 @@ pub struct CompiledFunction {
     pub code: ExecutableCode,
     pub machine_code_len: usize,
     pub trap_count: usize,
+    pub callees: Vec<u32>,
 }
 
 struct BodyReader<'a> {
@@ -464,16 +465,18 @@ pub fn compile_function(
     }
 
     let mut a = Assembler::new();
+    let mut callees: Vec<u32> = Vec::new();
     let num_locals = locals.len();
-    // 8 bytes per scalar local (16-byte aligned frame)
-    let frame_size = (((num_locals * 8) + 15) & !15) as i32;
-    let local_off = |idx: u32| -> i32 { -(((idx as i32) + 1) * 8) };
+    // Reserve [rbp - 8] for callee-saved rbx, then 8 bytes per scalar local (16-byte aligned frame).
+    let frame_size = ((((num_locals + 1) * 8) + 15) & !15) as i32;
+    let local_off = |idx: u32| -> i32 { -(((idx as i32) + 2) * 8) };
 
     // Prologue
     a.push(Gpr::Rbp);
     a.mov_rr64(Gpr::Rbp, Gpr::Rsp);
-    if frame_size > 0 {
-        a.sub_ri64(Gpr::Rsp, frame_size);
+    a.push(Gpr::Rbx);
+    if frame_size > 8 {
+        a.sub_ri64(Gpr::Rsp, frame_size - 8);
     }
 
     // Optional upper-bit poisoning for differential fuzzing of 32-bit guest indices
@@ -487,12 +490,19 @@ pub fn compile_function(
         }
     }
 
-    // Store incoming parameters (System V: rdi=arg0, rsi=arg1) into local slots
+    // Store incoming parameters (rdi=arg0, rsi=arg1, [rbp+16..]=arg2..N) into local slots
     if !ftype.params.is_empty() {
         a.mov_mr64(Gpr::Rbp, local_off(0), Gpr::Rdi);
     }
     if ftype.params.len() >= 2 {
         a.mov_mr64(Gpr::Rbp, local_off(1), Gpr::Rsi);
+    }
+    for k in 2..ftype.params.len() {
+        a.mov_rm64(Gpr::Rax, Gpr::Rbp, 16 + ((k - 2) as i32) * 8);
+        if opts.poison_upper_bits && ftype.params[k] == ValType::I32 {
+            a.or_rr64(Gpr::Rax, Gpr::R11);
+        }
+        a.mov_mr64(Gpr::Rbp, local_off(k as u32), Gpr::Rax);
     }
     // Zero-initialize non-param locals
     if num_locals > ftype.params.len() {
@@ -852,6 +862,49 @@ pub fn compile_function(
                         a.vzeroupper();
                     }
                     a.call_external(wasm_x32_bench_end_trampoline as *const () as usize);
+                } else if target_fn >= module.num_imported_funcs {
+                    let callee_ty = module
+                        .func_type_of(FuncIdx(target_fn))
+                        .ok_or_else(|| format!("missing callee type for func {}", target_fn))?;
+                    if callee_ty.results.len() > 1
+                        || callee_ty.params.iter().any(|v| !matches!(v, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64))
+                        || callee_ty.results.iter().any(|v| !matches!(v, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64))
+                    {
+                        return Err(format!("unsupported callee signature for func {}", target_fn));
+                    }
+                    callees.push(target_fn);
+                    let n = callee_ty.params.len();
+                    if n == 1 {
+                        a.pop(Gpr::Rdi);
+                    } else if n == 2 {
+                        a.pop(Gpr::Rsi);
+                        a.pop(Gpr::Rdi);
+                    } else if n > 2 {
+                        a.mov_rm64(Gpr::Rdi, Gpr::Rsp, ((n - 1) * 8) as i32);
+                        a.mov_rm64(Gpr::Rsi, Gpr::Rsp, ((n - 2) * 8) as i32);
+                        for j in 0..(n - 2) {
+                            a.mov_rm64(Gpr::Rax, Gpr::Rsp, (2 * j * 8) as i32);
+                            a.push(Gpr::Rax);
+                        }
+                    }
+                    #[cfg(target_pointer_width = "32")]
+                    {
+                        a.mov_rm32(Gpr::R11, Gpr::R12, VMContext::OFF_FUNC_REFS_PTR);
+                        a.mov_rm32(Gpr::R11, Gpr::R11, (target_fn as i32) * 4);
+                    }
+                    #[cfg(target_pointer_width = "64")]
+                    {
+                        a.mov_rm64(Gpr::R11, Gpr::R12, VMContext::OFF_FUNC_REFS_PTR);
+                        a.mov_rm64(Gpr::R11, Gpr::R11, (target_fn as i32) * 8);
+                    }
+                    a.call_reg(Gpr::R11);
+                    if n > 2 {
+                        a.add_ri64(Gpr::Rsp, ((2 * n - 2) * 8) as i32);
+                    }
+                    if !callee_ty.results.is_empty() {
+                        a.push(Gpr::Rax);
+                    }
+                    stack_height = stack_height.saturating_sub(n) + callee_ty.results.len();
                 } else {
                     return Err(format!("unsupported direct call target {}", target_fn));
                 }
@@ -1870,6 +1923,7 @@ pub fn compile_function(
     } else {
         a.xor_rr32(Gpr::Rax, Gpr::Rax);
     }
+    a.mov_rm64(Gpr::Rbx, Gpr::Rbp, -8);
     a.mov_rr64(Gpr::Rsp, Gpr::Rbp);
     a.pop(Gpr::Rbp);
     a.ret();
@@ -1891,6 +1945,7 @@ pub fn compile_function(
         code,
         machine_code_len,
         trap_count,
+        callees,
     })
 }
 
