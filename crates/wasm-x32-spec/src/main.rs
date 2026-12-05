@@ -22,6 +22,7 @@ struct SpecInstance {
     _globals: Vec<i64>,
     _simdutf: Box<SimdUtfHelperTable>,
     vmctx: VMContext,
+    tainted: bool,
 }
 
 impl SpecInstance {
@@ -70,10 +71,18 @@ impl SpecInstance {
             _globals: globals,
             _simdutf: simdutf,
             vmctx,
+            tainted: false,
         })
     }
 
+    fn has_mutable_state(&self) -> bool {
+        self._memory.is_some() || self.module.globals.iter().any(|g| g.mutable)
+    }
+
     fn invoke(&mut self, name: &str, args: &[WastArg<'_>]) -> InvokeOutcome {
+        if self.tainted {
+            return InvokeOutcome::Skipped;
+        }
         if args.len() > 2 {
             return InvokeOutcome::Skipped;
         }
@@ -233,16 +242,30 @@ fn run_wast_file(path: &Path) -> FileStats {
                         }
                         Err(_) => {
                             current = None;
+                            for inst in named.values_mut() {
+                                if inst.has_mutable_state() {
+                                    inst.tainted = true;
+                                }
+                            }
                         }
                     },
                     Err(_) => {
                         current = None;
+                        for inst in named.values_mut() {
+                            if inst.has_mutable_state() {
+                                inst.tainted = true;
+                            }
+                        }
                     }
                 }
             }
             WastDirective::Invoke(invoke) => {
                 if let Some(inst) = resolve_instance(&invoke, &mut current, &mut named) {
-                    let _ = inst.invoke(invoke.name, &invoke.args);
+                    if matches!(inst.invoke(invoke.name, &invoke.args), InvokeOutcome::Skipped)
+                        && inst.has_mutable_state()
+                    {
+                        inst.tainted = true;
+                    }
                 }
             }
             WastDirective::AssertReturn { span, exec, results } => {
@@ -259,7 +282,12 @@ fn run_wast_file(path: &Path) -> FileStats {
                     continue;
                 };
                 match inst.invoke(invoke.name, &invoke.args) {
-                    InvokeOutcome::Skipped => stats.skipped += 1,
+                    InvokeOutcome::Skipped => {
+                        if inst.has_mutable_state() {
+                            inst.tainted = true;
+                        }
+                        stats.skipped += 1;
+                    }
                     InvokeOutcome::Trap(t) => {
                         let (line, _) = span.linecol_in(&src);
                         stats.failed += 1;
