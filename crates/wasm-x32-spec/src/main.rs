@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use wasm_x32_baseline::{compile_function, CompileOptions, CompiledFunction};
 use wasm_x32_frontend::{parse_module, ExportKind, FuncIdx, ModuleInfo, ValType};
-use wasm_x32_runtime::{invoke_jit_args, LinearMemory, RuntimeTables, VMContext};
+use wasm_x32_runtime::{invoke_jit_args, invoke_jit_args_v128, LinearMemory, RuntimeTables, VMContext};
 use wasm_x32_simdutf::SimdUtfHelperTable;
-use wast::core::{NanPattern, WastArgCore, WastRetCore};
+use wast::core::{NanPattern, V128Pattern, WastArgCore, WastRetCore};
 use wast::parser::{self, ParseBuffer};
 use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet, Wat};
 
@@ -202,6 +202,11 @@ impl SpecInstance {
                 WastArg::Core(WastArgCore::I64(v)) => raw_args.push(*v),
                 WastArg::Core(WastArgCore::F32(f)) => raw_args.push(f.bits as i64),
                 WastArg::Core(WastArgCore::F64(f)) => raw_args.push(f.bits as i64),
+                WastArg::Core(WastArgCore::V128(v)) => {
+                    let b = v.to_le_bytes();
+                    raw_args.push(u64::from_le_bytes(b[0..8].try_into().unwrap()) as i64);
+                    raw_args.push(u64::from_le_bytes(b[8..16].try_into().unwrap()) as i64);
+                }
                 _ => return InvokeOutcome::Skipped,
             }
         }
@@ -215,15 +220,23 @@ impl SpecInstance {
         };
 
         let result_ty = ftype.results.first().copied();
-        match unsafe { invoke_jit_args(entry_ptr, &mut self.vmctx, &raw_args) } {
-            Ok(val) => InvokeOutcome::Ok(val, result_ty),
-            Err(trap) => InvokeOutcome::Trap(format!("{:?}", trap)),
+        if result_ty == Some(ValType::V128) {
+            match unsafe { invoke_jit_args_v128(entry_ptr, &mut self.vmctx, &raw_args) } {
+                Ok(bytes) => InvokeOutcome::OkV128(bytes),
+                Err(trap) => InvokeOutcome::Trap(format!("{:?}", trap)),
+            }
+        } else {
+            match unsafe { invoke_jit_args(entry_ptr, &mut self.vmctx, &raw_args) } {
+                Ok(val) => InvokeOutcome::Ok(val, result_ty),
+                Err(trap) => InvokeOutcome::Trap(format!("{:?}", trap)),
+            }
         }
     }
 }
 
 enum InvokeOutcome {
     Ok(i64, Option<ValType>),
+    OkV128([u8; 16]),
     Trap(String),
     Skipped,
 }
@@ -274,6 +287,38 @@ fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
             }
         }
         _ => None,
+    }
+}
+
+
+fn check_v128_result(actual: [u8; 16], ret: &WastRet<'_>) -> Option<Result<(), String>> {
+    let WastRet::Core(WastRetCore::V128(pat)) = ret else {
+        return None;
+    };
+    let ok = match pat {
+        V128Pattern::I8x16(exp) => (0..16).all(|i| actual[i] as i8 == exp[i]),
+        V128Pattern::I16x8(exp) => (0..8).all(|i| i16::from_le_bytes([actual[2*i], actual[2*i+1]]) == exp[i]),
+        V128Pattern::I32x4(exp) => (0..4).all(|i| i32::from_le_bytes(actual[4*i..4*i+4].try_into().unwrap()) == exp[i]),
+        V128Pattern::I64x2(exp) => (0..2).all(|i| i64::from_le_bytes(actual[8*i..8*i+8].try_into().unwrap()) == exp[i]),
+        V128Pattern::F32x4(exp) => (0..4).all(|i| {
+            let bits = u32::from_le_bytes(actual[4*i..4*i+4].try_into().unwrap());
+            match exp[i] {
+                NanPattern::CanonicalNan | NanPattern::ArithmeticNan => f32::from_bits(bits).is_nan(),
+                NanPattern::Value(v) => bits == v.bits,
+            }
+        }),
+        V128Pattern::F64x2(exp) => (0..2).all(|i| {
+            let bits = u64::from_le_bytes(actual[8*i..8*i+8].try_into().unwrap());
+            match exp[i] {
+                NanPattern::CanonicalNan | NanPattern::ArithmeticNan => f64::from_bits(bits).is_nan(),
+                NanPattern::Value(v) => bits == v.bits,
+            }
+        }),
+    };
+    if ok {
+        Some(Ok(()))
+    } else {
+        Some(Err(format!("expected v128 {:?}, got {:02x?}", pat, actual)))
     }
 }
 
@@ -392,6 +437,28 @@ fn run_wast_file(path: &Path) -> FileStats {
                             ));
                         }
                     }
+                    InvokeOutcome::OkV128(bytes) => {
+                        if results.is_empty() {
+                            stats.passed += 1;
+                        } else {
+                            match check_v128_result(bytes, &results[0]) {
+                                None => stats.skipped += 1,
+                                Some(Ok(())) => stats.passed += 1,
+                                Some(Err(msg)) => {
+                                    let (line, _) = span.linecol_in(&src);
+                                    stats.failed += 1;
+                                    if stats.failures.len() < 10 {
+                                        stats.failures.push(format!(
+                                            "line {}: invoke "{}": {}",
+                                            line + 1,
+                                            invoke.name,
+                                            msg
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     InvokeOutcome::Ok(val, _) => {
                         if results.is_empty() {
                             stats.passed += 1;
@@ -438,6 +505,18 @@ fn run_wast_file(path: &Path) -> FileStats {
                         stats.skipped += 1;
                     }
                     InvokeOutcome::Trap(_) => stats.passed += 1,
+                    InvokeOutcome::OkV128(_) => {
+                        let (line, _) = span.linecol_in(&src);
+                        stats.failed += 1;
+                        if stats.failures.len() < 10 {
+                            stats.failures.push(format!(
+                                "line {}: invoke "{}" expected trap "{}", got v128",
+                                line + 1,
+                                invoke.name,
+                                message
+                            ));
+                        }
+                    }
                     InvokeOutcome::Ok(val, _) => {
                         let (line, _) = span.linecol_in(&src);
                         stats.failed += 1;

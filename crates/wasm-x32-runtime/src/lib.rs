@@ -638,7 +638,15 @@ extern "C" fn wasm_signal_handler(sig: i32, _info: *mut c_void, uctx_raw: *mut c
 }
 
 fn lookup_trap_code(pc: usize) -> Option<TrapCode> {
-    let reg = slab_registry().try_lock().ok()?;
+    let mut reg_opt = None;
+    for _ in 0..2048 {
+        if let Ok(r) = slab_registry().try_lock() {
+            reg_opt = Some(r);
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let reg = reg_opt?;
     let idx = reg.partition_point(|r| r.base + r.len <= pc);
     let slab = reg.get(idx)?;
     if pc < slab.base || pc >= slab.base + slab.len {
@@ -782,6 +790,7 @@ global_asm!(
     "mov rsp, r13",
     "pop r9",
     "mov [r9], rax",
+    "mov [r9 + 8], rdx",
     "xor eax, eax",
     "pop r15",
     "pop r14",
@@ -929,6 +938,7 @@ global_asm!(
     "mov rsp, r13",
     "pop r9",
     "mov [r9], rax",
+    "mov [r9 + 8], rdx",
     "xor eax, eax",
     "pop r15",
     "pop r14",
@@ -986,14 +996,14 @@ extern "C" {
 }
 
 /// Execute a JIT-compiled Wasm function with an arbitrary slice of scalar `i64`-encoded arguments.
-pub unsafe fn invoke_jit_args(
+pub unsafe fn invoke_jit_args_raw(
     entry_ptr: usize,
     vmctx: &mut VMContext,
     args: &[i64],
-) -> Result<i64, TrapCode> {
+) -> Result<[i64; 2], TrapCode> {
     install_signal_handlers();
     let mut jmp_buf = TrapJumpBuf::default();
-    let mut out_res: i64 = 0;
+    let mut out_res: [i64; 2] = [0, 0];
 
     TLS_JMP_BUF.with(|p| p.set(&mut jmp_buf as *mut TrapJumpBuf));
     TLS_TRAP_CODE.with(|c| c.set(0));
@@ -1005,7 +1015,7 @@ pub unsafe fn invoke_jit_args(
         args.as_ptr(),
         args.len(),
         &mut jmp_buf as *mut TrapJumpBuf,
-        &mut out_res as *mut i64,
+        out_res.as_mut_ptr(),
     );
 
     TLS_TRAP_ACTIVE.with(|a| a.set(false));
@@ -1017,6 +1027,27 @@ pub unsafe fn invoke_jit_args(
     } else {
         Ok(out_res)
     }
+}
+
+pub unsafe fn invoke_jit_args(
+    entry_ptr: usize,
+    vmctx: &mut VMContext,
+    args: &[i64],
+) -> Result<i64, TrapCode> {
+    invoke_jit_args_raw(entry_ptr, vmctx, args).map(|r| r[0])
+}
+
+pub unsafe fn invoke_jit_args_v128(
+    entry_ptr: usize,
+    vmctx: &mut VMContext,
+    args: &[i64],
+) -> Result<[u8; 16], TrapCode> {
+    invoke_jit_args_raw(entry_ptr, vmctx, args).map(|r| {
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&(r[0] as u64).to_le_bytes());
+        out[8..16].copy_from_slice(&(r[1] as u64).to_le_bytes());
+        out
+    })
 }
 
 /// Execute a JIT-compiled Wasm function with full signal-trap recovery (`SIGSEGV`/`SIGFPE`/`SIGILL`).
