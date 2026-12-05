@@ -1031,7 +1031,7 @@ fn emit_t2_body(
                     .ctrl
                     .iter()
                     .rev()
-                    .find(|f| matches!(f.kind, T2BlockKind::Func | T2BlockKind::InlinedFunc))
+                    .find(|f| matches!(f.kind, T2BlockKind::Function | T2BlockKind::InlinedFunc))
                     .ok_or("no enclosing func frame for return_call")?
                     .start_label;
                 let ftype = ctx.module.func_type_of(FuncIdx(target_fn)).ok_or("no self type")?;
@@ -1061,7 +1061,7 @@ fn emit_t2_body(
                 // Only push a dummy result if the immediate enclosing frame is the function itself (not a void if/block).
                 let in_func_frame = matches!(
                     ctx.ctrl.last().map(|f| f.kind),
-                    Some(T2BlockKind::Func | T2BlockKind::InlinedFunc)
+                    Some(T2BlockKind::Function | T2BlockKind::InlinedFunc)
                 );
                 if in_func_frame {
                     if let Some(&rt) = ftype.results.first() {
