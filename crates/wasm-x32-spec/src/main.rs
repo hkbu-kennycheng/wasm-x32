@@ -65,7 +65,7 @@ impl SpecInstance {
                     exports.insert(module.name(exp.name).to_string(), idx);
                 }
                 ExportKind::Global(idx) => {
-                    global_exports.insert(module.name(exp.name).to_string(), idx);
+                    global_exports.insert(module.name(exp.name).to_string(), idx.0);
                 }
                 _ => {}
             }

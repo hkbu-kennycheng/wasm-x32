@@ -2643,8 +2643,8 @@ fn emit_t2_body(
                             ctx.simd_stack.push(SimdVal::Xmm(d));
                         }
                     }
-                    34 => {
-                        // f64x2.extract_lane 0..=1
+                    33 => {
+                        // f64x2.extract_lane 0..=1 (0xFD 0x21)
                         let lane = r.read_u8()?;
                         if lane > 1 {
                             return Err("f64x2 lane".into());
