@@ -246,6 +246,8 @@ impl SpecInstance {
                     raw_args.push(u64::from_le_bytes(b[0..8].try_into().unwrap()) as i64);
                     raw_args.push(u64::from_le_bytes(b[8..16].try_into().unwrap()) as i64);
                 }
+                WastArg::Core(WastArgCore::RefNull(_)) => raw_args.push(-1i64),
+                WastArg::Core(WastArgCore::RefExtern(n)) => raw_args.push(*n as i64),
                 _ => return InvokeOutcome::Skipped,
             }
         }
@@ -323,6 +325,31 @@ fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
                 Some(Ok(()))
             } else {
                 Some(Err(format!("expected f64 {:?}, got {:#018x} ({})", pat, got_bits, got_f)))
+            }
+        }
+        WastRet::Core(WastRetCore::RefNull(_)) => {
+            if actual == -1i64 {
+                Some(Ok(()))
+            } else {
+                Some(Err(format!("expected ref.null (-1), got {}", actual)))
+            }
+        }
+        WastRet::Core(WastRetCore::RefExtern(exp)) => {
+            let ok = match exp {
+                Some(n) => actual == *n as i64,
+                None => actual != -1i64,
+            };
+            if ok {
+                Some(Ok(()))
+            } else {
+                Some(Err(format!("expected ref.extern {:?}, got {}", exp, actual)))
+            }
+        }
+        WastRet::Core(WastRetCore::RefFunc(_)) => {
+            if actual != -1i64 {
+                Some(Ok(()))
+            } else {
+                Some(Err("expected non-null ref.func, got null".into()))
             }
         }
         _ => None,

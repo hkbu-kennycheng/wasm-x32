@@ -473,6 +473,60 @@ def gen_lz_rle_scan():
     return wasm, to_i32((tokens + int(score)) & 0xFFFFFFFF)
 
 
+
+
+def gen_simd_f32x4_mem():
+    """Vectorized 4-wide f32x4 SAXPY memory loop using v128.load/store (BCE) + f32x4.mul/add."""
+    n = 50_000
+    body = bytearray()
+    # Locals: 0=i, 1=acc (2 x i32)
+    body += b"\x01\x02\x7f"
+    # Pre-seed 256 x 16B vectors in linear memory (4 KiB) BEFORE bench::start
+    body += b"\x02\x40\x03\x40"
+    body += b"\x20\x00\x41" + sleb128(256) + b"\x4f\x0d\x01"
+    body += b"\x20\x00\x41\x04\x74"  # i << 4
+    body += b"\xfd\x0c" + struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+    body += b"\xfd\x0b\x04\x00"  # v128.store align=4 offset=0
+    body += b"\x20\x00\x41\x01\x6a\x21\x00"
+    body += b"\x0c\x00\x0b\x0b"
+    body += b"\x41\x00\x21\x00"
+
+    body += b"\x10\x00"  # call bench::start
+    body += b"\x02\x40\x03\x40"
+    body += b"\x20\x00\x41" + sleb128(n) + b"\x4f\x0d\x01"
+    # addr = (i & 0xFF) << 4  (max 4080, +16 = 4096 <= 65536 -> BCE eliminated!)
+    # v = f32x4.add(f32x4.mul(v128.load(addr), [1.0, 1.0, 1.0, 1.0]), [0.25, 0.5, 0.75, 1.0])
+    # v128.store(addr, v)
+    body += b"\x20\x00\x41" + sleb128(0xFF) + b"\x71\x41\x04\x74"
+    body += b"\x20\x00\x41" + sleb128(0xFF) + b"\x71\x41\x04\x74"
+    body += b"\xfd\x00\x04\x00"  # v128.load
+    body += b"\xfd\x0c" + struct.pack("<4f", 1.0, 1.0, 1.0, 1.0)
+    body += b"\xfd" + uleb128(230)  # f32x4.mul
+    body += b"\xfd\x0c" + struct.pack("<4f", 0.25, 0.5, 0.75, 1.0)
+    body += b"\xfd" + uleb128(228)  # f32x4.add
+    body += b"\xfd\x0b\x04\x00"  # v128.store
+    # acc += i32x4.extract_lane 0 (v128.load(addr))
+    body += b"\x20\x01"
+    body += b"\x20\x00\x41" + sleb128(0xFF) + b"\x71\x41\x04\x74"
+    body += b"\xfd\x00\x04\x00"
+    body += b"\xfd\x1b\x00"
+    body += b"\x6a\x21\x01"
+    body += b"\x20\x00\x41\x01\x6a\x21\x00"
+    body += b"\x0c\x00\x0b\x0b"
+    body += b"\x10\x01"  # call bench::end
+    body += b"\x20\x01\x0b"
+
+    lanes = [1.0] * 256
+    acc = 0
+    for i in range(n):
+        idx = i & 0xFF
+        v = struct.unpack("<f", struct.pack("<f", lanes[idx] * 1.0 + 0.25))[0]
+        lanes[idx] = v
+        bits = struct.unpack("<I", struct.pack("<f", v))[0]
+        acc = (acc + bits) & 0xFFFFFFFF
+    return build_module(bytes(body), with_memory=True), to_i32(acc)
+
+
 def main():
     out_dir = Path("benchmarks/sightglass")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -485,6 +539,7 @@ def main():
         ("chacha20-crypt", gen_chacha20_crypt),
         ("sha256-hash", gen_sha256_hash),
         ("lz-rle-scan", gen_lz_rle_scan),
+        ("simd-f32x4-mem", gen_simd_f32x4_mem),
     ]
     suite_lines = [
         "# Sightglass benchmark suite for wasm-x32 (Wasm 2.0 + SIMD)",

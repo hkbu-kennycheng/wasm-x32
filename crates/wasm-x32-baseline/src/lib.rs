@@ -411,6 +411,7 @@ struct ControlFrame {
     start_label: Label,
     end_label: Label,
     stack_height: usize,
+    param_count: usize,
     result_count: usize,
     parent_unreachable: bool,
 }
@@ -418,7 +419,7 @@ struct ControlFrame {
 impl ControlFrame {
     fn branch_arity(&self) -> usize {
         match self.kind {
-            BlockKind::Loop => 0,
+            BlockKind::Loop => self.param_count,
             _ => self.result_count,
         }
     }
@@ -459,17 +460,13 @@ pub fn compile_function(
             0x7D => ValType::F32,
             0x7C => ValType::F64,
             0x7B => ValType::V128,
+            0x70 => ValType::FuncRef,
+            0x6F => ValType::ExternRef,
             other => return Err(format!("unsupported local valtype 0x{:02X}", other)),
         };
         for _ in 0..count {
             locals.push(vt);
         }
-    }
-    if ftype.params.iter().any(|v| !matches!(v, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64 | ValType::V128)) {
-        return Err("unsupported ref param type".into());
-    }
-    if ftype.results.iter().any(|v| !matches!(v, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64 | ValType::V128)) {
-        return Err("unsupported ref result type".into());
     }
 
     // Resolve direct JIT intrinsic imports (`env::utf8_validate`, `bench::start`, `bench::end`)
@@ -551,9 +548,14 @@ pub fn compile_function(
         a.xor_rr32(Gpr::Rax, Gpr::Rax);
         for i in ftype.params.len()..num_locals {
             let off = local_off(i as u32);
-            a.mov_mr64(Gpr::Rbp, off, Gpr::Rax);
-            if locals[i] == ValType::V128 {
-                a.mov_mr64(Gpr::Rbp, off + 8, Gpr::Rax);
+            if matches!(locals[i], ValType::FuncRef | ValType::ExternRef) {
+                a.mov_ri64(Gpr::Rcx, u64::MAX);
+                a.mov_mr64(Gpr::Rbp, off, Gpr::Rcx);
+            } else {
+                a.mov_mr64(Gpr::Rbp, off, Gpr::Rax);
+                if locals[i] == ValType::V128 {
+                    a.mov_mr64(Gpr::Rbp, off + 8, Gpr::Rax);
+                }
             }
         }
     }
@@ -569,32 +571,30 @@ pub fn compile_function(
         start_label: fn_start,
         end_label: fn_end,
         stack_height: 0,
+        param_count: 0,
         result_count: ftype.results.len(),
         parent_unreachable: false,
     }];
     let mut stack_height: usize = 0;
     let mut unreachable_code = false;
 
-    let parse_block_results = |r: &mut BodyReader<'_>, module: &ModuleInfo| -> Result<usize, String> {
+    let parse_block_sig = |r: &mut BodyReader<'_>, module: &ModuleInfo| -> Result<(usize, usize), String> {
         let bt = r.read_i64_leb()?;
         if bt == -64 {
-            // 0x40 empty block type
-            Ok(0)
-        } else if matches!(bt, -1 | -2 | -3 | -4) {
-            // i32 (-1/0x7F), i64 (-2/0x7E), f32 (-3/0x7D), f64 (-4/0x7C)
-            Ok(1)
+            Ok((0, 0))
+        } else if matches!(bt, -1 | -2 | -3 | -4 | -16 | -17) {
+            Ok((0, 1))
         } else if bt >= 0 {
             let t = module
                 .types
                 .get(bt as usize)
                 .ok_or_else(|| format!("invalid block type index {}", bt))?;
-            if !t.params.is_empty() || t.results.len() > 1 {
-                return Err("multi-value or param block type not supported".into());
+            if t.params.iter().any(|v| matches!(v, ValType::V128))
+                || t.results.iter().any(|v| matches!(v, ValType::V128))
+            {
+                return Err("v128 multi-value block type not supported".into());
             }
-            if t.results.iter().any(|v| matches!(v, ValType::V128 | ValType::FuncRef | ValType::ExternRef)) {
-                return Err("non-scalar block result not supported".into());
-            }
-            Ok(t.results.len())
+            Ok((t.params.len(), t.results.len()))
         } else {
             Err(format!("unsupported block type {}", bt))
         }
@@ -607,15 +607,29 @@ pub fn compile_function(
         };
         let arity = target_frame.branch_arity();
         let target_off = frame_size + (target_frame.stack_height as i32) * 8;
-        if arity == 1 {
+        if arity == 0 {
+            a.mov_rr64(Gpr::Rsp, Gpr::Rbp);
+            if target_off > 0 {
+                a.sub_ri64(Gpr::Rsp, target_off);
+            }
+        } else if arity == 1 {
             a.pop(Gpr::Rax);
-        }
-        a.mov_rr64(Gpr::Rsp, Gpr::Rbp);
-        if target_off > 0 {
-            a.sub_ri64(Gpr::Rsp, target_off);
-        }
-        if arity == 1 {
+            a.mov_rr64(Gpr::Rsp, Gpr::Rbp);
+            if target_off > 0 {
+                a.sub_ri64(Gpr::Rsp, target_off);
+            }
             a.push(Gpr::Rax);
+        } else {
+            let new_off = target_off + (arity as i32) * 8;
+            a.mov_rr64(Gpr::R11, Gpr::Rbp);
+            if new_off > 0 {
+                a.sub_ri64(Gpr::R11, new_off);
+            }
+            for i in (0..arity).rev() {
+                a.mov_rm64(Gpr::Rax, Gpr::Rsp, (i as i32) * 8);
+                a.mov_mr64(Gpr::R11, (i as i32) * 8, Gpr::Rax);
+            }
+            a.mov_rr64(Gpr::Rsp, Gpr::R11);
         }
         a.jmp(target_label);
     };
@@ -695,7 +709,7 @@ pub fn compile_function(
         if unreachable_code {
             match op {
                 0x02 | 0x03 | 0x04 => {
-                    let rc = parse_block_results(&mut r, module)?;
+                    let (pc, rc) = parse_block_sig(&mut r, module)?;
                     let s = a.create_label();
                     let e = a.create_label();
                     let kind = match op {
@@ -708,6 +722,7 @@ pub fn compile_function(
                         start_label: s,
                         end_label: e,
                         stack_height,
+                        param_count: pc,
                         result_count: rc,
                         parent_unreachable: true,
                     });
@@ -720,7 +735,7 @@ pub fn compile_function(
                                     a.bind_label(el);
                                 }
                             }
-                            stack_height = frame.stack_height;
+                            stack_height = frame.stack_height + frame.param_count;
                             unreachable_code = false;
                         }
                     }
@@ -747,6 +762,9 @@ pub fn compile_function(
                     let n = r.read_u32_leb()?;
                     for _ in 0..n { let _ = r.read_u8()?; }
                 }
+                0xD0 => { let _ = r.read_i64_leb()?; }
+                0xD1 => {}
+                0xD2 => { let _ = r.read_u32_leb()?; }
                 0x28..=0x3E => {
                     let align = r.read_u32_leb()?;
                     if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
@@ -792,6 +810,7 @@ pub fn compile_function(
                     let simd_op = r.read_u32_leb()?;
                     match simd_op {
                         0..=11 | 92 | 93 => { let _ = r.read_u32_leb()?; let _ = read_mem_offset(&mut r)?; }
+                        84..=91 => { let _ = r.read_u32_leb()?; let _ = read_mem_offset(&mut r)?; let _ = r.read_u8()?; }
                         12 | 13 => { let _ = r.read_bytes(16)?; }
                         15..=20 | 82 => {}
                         21..=34 => { let _ = r.read_u8()?; }
@@ -814,7 +833,7 @@ pub fn compile_function(
             }
             0x02 => {
                 // block
-                let rc = parse_block_results(&mut r, module)?;
+                let (pc, rc) = parse_block_sig(&mut r, module)?;
                 let s = a.create_label();
                 let e = a.create_label();
                 a.bind_label(s);
@@ -822,14 +841,15 @@ pub fn compile_function(
                     kind: BlockKind::Block,
                     start_label: s,
                     end_label: e,
-                    stack_height,
+                    stack_height: stack_height.saturating_sub(pc),
+                    param_count: pc,
                     result_count: rc,
                     parent_unreachable: false,
                 });
             }
             0x03 => {
                 // loop
-                let rc = parse_block_results(&mut r, module)?;
+                let (pc, rc) = parse_block_sig(&mut r, module)?;
                 let s = a.create_label();
                 let e = a.create_label();
                 a.bind_label(s);
@@ -837,14 +857,15 @@ pub fn compile_function(
                     kind: BlockKind::Loop,
                     start_label: s,
                     end_label: e,
-                    stack_height,
+                    stack_height: stack_height.saturating_sub(pc),
+                    param_count: pc,
                     result_count: rc,
                     parent_unreachable: false,
                 });
             }
             0x04 => {
                 // if
-                let rc = parse_block_results(&mut r, module)?;
+                let (pc, rc) = parse_block_sig(&mut r, module)?;
                 let s = a.create_label();
                 let else_l = a.create_label();
                 let e = a.create_label();
@@ -859,7 +880,8 @@ pub fn compile_function(
                     },
                     start_label: s,
                     end_label: e,
-                    stack_height,
+                    stack_height: stack_height.saturating_sub(pc),
+                    param_count: pc,
                     result_count: rc,
                     parent_unreachable: false,
                 });
@@ -873,7 +895,7 @@ pub fn compile_function(
                             a.bind_label(el);
                         }
                     }
-                    stack_height = frame.stack_height;
+                    stack_height = frame.stack_height + frame.param_count;
                 }
             }
             0x0B => {
@@ -969,8 +991,8 @@ pub fn compile_function(
                         .func_type_of(FuncIdx(target_fn))
                         .ok_or_else(|| format!("missing callee type for func {}", target_fn))?;
                     if callee_ty.results.len() > 1
-                        || callee_ty.params.iter().any(|v| !matches!(v, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64))
-                        || callee_ty.results.iter().any(|v| !matches!(v, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64))
+                        || callee_ty.params.iter().any(|v| matches!(v, ValType::V128))
+                        || callee_ty.results.iter().any(|v| matches!(v, ValType::V128))
                     {
                         return Err(format!("unsupported callee signature for func {}", target_fn));
                     }
@@ -1104,8 +1126,6 @@ pub fn compile_function(
                         let t = r.read_u8()?;
                         if t == 0x7B {
                             is_v128_sel = true;
-                        } else if t == 0x70 || t == 0x6F {
-                            return Err("ref select not supported".into());
                         }
                     }
                 } else if prev_was_v128 {
@@ -2108,6 +2128,30 @@ pub fn compile_function(
                     other => return Err(format!("unsupported 0xFC sub-opcode {}", other)),
                 }
             }
+            0xD0 => {
+                // ref.null heaptype
+                let _ = r.read_i64_leb()?;
+                a.mov_ri64(Gpr::Rax, u64::MAX);
+                a.push(Gpr::Rax);
+                stack_height += 1;
+                last_was_v128 = false;
+            }
+            0xD1 => {
+                // ref.is_null
+                a.pop(Gpr::Rax);
+                a.cmp_ri64(Gpr::Rax, -1);
+                a.setcc(Cond::E, Gpr::Rax);
+                a.push(Gpr::Rax);
+                last_was_v128 = false;
+            }
+            0xD2 => {
+                // ref.func funcidx
+                let fidx = r.read_u32_leb()?;
+                a.mov_ri64(Gpr::Rax, fidx as u64);
+                a.push(Gpr::Rax);
+                stack_height += 1;
+                last_was_v128 = false;
+            }
             0xFD => {
                 let simd_op = r.read_u32_leb()?;
                 match simd_op {
@@ -2238,6 +2282,74 @@ pub fn compile_function(
                         stack_height += 1;
                         prev_was_v128 = last_was_v128;
                         last_was_v128 = true;
+                    }
+                    84..=87 => {
+                        // v128.load8/16/32/64_lane
+                        let align = r.read_u32_leb()?;
+                        if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
+                        let offset = read_mem_offset(&mut r)?;
+                        let lane = r.read_u8()?;
+                        let (size, replace_op) = match simd_op {
+                            84 => (1u64, 23u32),
+                            85 => (2u64, 26u32),
+                            86 => (4u64, 28u32),
+                            _ => (8u64, 30u32),
+                        };
+                        a.mov_rm64(Gpr::R11, Gpr::Rsp, 16);
+                        let disp = emit_mem_check(&mut a, offset, size, &mut need_oob_stub);
+                        match simd_op {
+                            84 => a.movzx_rm8_idx(Gpr::Rdx, Gpr::R14, Gpr::R11, disp, false),
+                            85 => a.movzx_rm16_idx(Gpr::Rdx, Gpr::R14, Gpr::R11, disp, false),
+                            86 => a.mov_rm32_idx(Gpr::Rdx, Gpr::R14, Gpr::R11, disp),
+                            _ => a.mov_rm64_idx(Gpr::Rdx, Gpr::R14, Gpr::R11, disp),
+                        }
+                        // Shift v128 up by 8 bytes to pop addr underneath
+                        a.mov_rm64(Gpr::Rax, Gpr::Rsp, 8);
+                        a.mov_mr64(Gpr::Rsp, 16, Gpr::Rax);
+                        a.mov_rm64(Gpr::Rax, Gpr::Rsp, 0);
+                        a.mov_mr64(Gpr::Rsp, 8, Gpr::Rax);
+                        a.add_ri64(Gpr::Rsp, 8);
+                        a.mov_rr64(Gpr::Rcx, Gpr::Rsp);
+                        a.mov_ri32(Gpr::Rsi, lane as i32);
+                        a.mov_ri32(Gpr::Rdi, replace_op as i32);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(simd::simd_replace_lane as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        stack_height = stack_height.saturating_sub(1);
+                        prev_was_v128 = last_was_v128;
+                        last_was_v128 = true;
+                    }
+                    88..=91 => {
+                        // v128.store8/16/32/64_lane
+                        let align = r.read_u32_leb()?;
+                        if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
+                        let offset = read_mem_offset(&mut r)?;
+                        let lane = r.read_u8()?;
+                        let (size, extract_op) = match simd_op {
+                            88 => (1u64, 22u32),
+                            89 => (2u64, 25u32),
+                            90 => (4u64, 27u32),
+                            _ => (8u64, 29u32),
+                        };
+                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp);
+                        a.mov_ri32(Gpr::Rsi, lane as i32);
+                        a.mov_ri32(Gpr::Rdi, extract_op as i32);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(simd::simd_extract_lane as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.mov_rm64(Gpr::R11, Gpr::Rsp, 16);
+                        a.add_ri64(Gpr::Rsp, 24);
+                        stack_height = stack_height.saturating_sub(3);
+                        let disp = emit_mem_check(&mut a, offset, size, &mut need_oob_stub);
+                        match simd_op {
+                            88 => a.mov_mr8_idx(Gpr::R14, Gpr::R11, disp, Gpr::Rax),
+                            89 => a.mov_mr16_idx(Gpr::R14, Gpr::R11, disp, Gpr::Rax),
+                            90 => a.mov_mr32_idx(Gpr::R14, Gpr::R11, disp, Gpr::Rax),
+                            _ => a.mov_mr64_idx(Gpr::R14, Gpr::R11, disp, Gpr::Rax),
+                        }
+                        last_was_v128 = false;
                     }
                     13 => {
                         let lanes = r.read_bytes(16)?;
