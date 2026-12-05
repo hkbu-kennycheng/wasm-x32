@@ -96,6 +96,7 @@ extern "C" fn sightglass_exec_end_trampoline() {
 struct BenchInstance {
     _memory: Option<LinearMemory>,
     _globals: Vec<i64>,
+    _func_refs: Vec<usize>,
     _simdutf_table: Box<SimdUtfHelperTable>,
     vmctx: VMContext,
 }
@@ -123,6 +124,7 @@ struct BenchState {
     entry_func: Option<FuncIdx>,
     entry_result_type: Option<ValType>,
     compiled: Option<CompiledFunction>,
+    compiled_all: Vec<CompiledFunction>,
     instance: Option<BenchInstance>,
 }
 
@@ -191,6 +193,7 @@ pub unsafe extern "C" fn wasm_bench_create(
         entry_func: None,
         entry_result_type: None,
         compiled: None,
+        compiled_all: Vec::new(),
         instance: None,
     });
 
@@ -239,11 +242,28 @@ pub unsafe extern "C" fn wasm_bench_compile(
     let entry_result_type = module
         .func_type_of(entry_func)
         .and_then(|ft| ft.results.first().copied());
-    let compiled = match if st.use_tier1_only { compile_tier1(&st.wasm_bytes, &module, entry_func, st.compile_opts) } else { compile_function_tier2(&st.wasm_bytes, &module, entry_func, st.compile_opts) } {
-        Ok(c) => c,
-        Err(e) => {
+    let mut compiled_all = Vec::with_capacity(module.bodies.len());
+    for li in 0..module.bodies.len() {
+        let fidx = FuncIdx(module.num_imported_funcs + li as u32);
+        let cf = match if st.use_tier1_only {
+            compile_tier1(&st.wasm_bytes, &module, fidx, st.compile_opts)
+        } else {
+            compile_function_tier2(&st.wasm_bytes, &module, fidx, st.compile_opts)
+        } {
+            Ok(c) => c,
+            Err(e) => {
+                (st.compilation_end)(st.compilation_timer);
+                eprintln!("wasm-x32-sightglass: compile_function failed for {:?}: {}", fidx, e);
+                return -4;
+            }
+        };
+        compiled_all.push(cf);
+    }
+    let entry_local = match entry_func.0.checked_sub(module.num_imported_funcs) {
+        Some(i) if (i as usize) < compiled_all.len() => i as usize,
+        _ => {
             (st.compilation_end)(st.compilation_timer);
-            eprintln!("wasm-x32-sightglass: compile_function failed: {}", e);
+            eprintln!("wasm-x32-sightglass: entry function is imported");
             return -4;
         }
     };
@@ -252,7 +272,10 @@ pub unsafe extern "C" fn wasm_bench_compile(
     st.module = Some(module);
     st.entry_func = Some(entry_func);
     st.entry_result_type = entry_result_type;
-    st.compiled = Some(compiled);
+    st.compiled = None;
+    st.compiled_all = compiled_all;
+    // Keep entry index via st.entry_func; compiled_all[entry_local] holds executable code.
+    let _ = entry_local;
     st.instance = None;
     0
 }
@@ -303,13 +326,19 @@ pub unsafe extern "C" fn wasm_bench_instantiate(state: *const c_void) -> i32 {
     } else {
         globals.as_mut_ptr()
     };
+    let mut func_refs = vec![0usize; module.num_imported_funcs as usize + st.compiled_all.len()];
+    for (li, cf) in st.compiled_all.iter().enumerate() {
+        func_refs[module.num_imported_funcs as usize + li] = cf.code.entry_ptr();
+    }
     let simdutf_table = Box::new(SimdUtfHelperTable::resolve());
-    let vmctx = VMContext::new(memory.as_ref(), globals_ptr, &*simdutf_table);
+    let mut vmctx = VMContext::new(memory.as_ref(), globals_ptr, &*simdutf_table);
+    vmctx.func_refs_ptr = func_refs.as_ptr();
     (st.instantiation_end)(st.instantiation_timer);
 
     st.instance = Some(BenchInstance {
         _memory: memory,
         _globals: globals,
+        _func_refs: func_refs,
         _simdutf_table: simdutf_table,
         vmctx,
     });
@@ -322,9 +351,15 @@ pub unsafe extern "C" fn wasm_bench_execute(state: *const c_void) -> i32 {
         return -1;
     }
     let st = &mut *(state as *mut BenchState);
-    let entry_ptr = match st.compiled.as_ref() {
-        Some(c) => c.code.entry_ptr(),
-        None => return -2,
+    let entry_ptr = match (st.module.as_ref(), st.entry_func) {
+        (Some(m), Some(ef)) => match ef.0.checked_sub(m.num_imported_funcs) {
+            Some(li) => match st.compiled_all.get(li as usize) {
+                Some(c) => c.code.entry_ptr(),
+                None => return -2,
+            },
+            None => return -2,
+        },
+        _ => return -2,
     };
     let inst = match st.instance.as_mut() {
         Some(i) => i,
@@ -556,14 +591,27 @@ mod tests {
                 } else {
                     None
                 };
-                for (tier_name, cf) in [
-                    ("tier1-poison", compile_tier1(&bytes, &m, entry_fn, CompileOptions { poison_upper_bits: true }).unwrap_or_else(|e| panic!("compile t1 {:?}: {}", p, e))),
-                    ("tier2", compile_function_tier2(&bytes, &m, entry_fn, CompileOptions::default()).unwrap_or_else(|e| panic!("compile t2 {:?}: {}", p, e))),
-                ] {
+                for (tier_name, use_t1) in [("tier1-poison", true), ("tier2", false)] {
+                    let mut all_cf = Vec::with_capacity(m.bodies.len());
+                    for li in 0..m.bodies.len() {
+                        let fi = FuncIdx(m.num_imported_funcs + li as u32);
+                        let cf = if use_t1 {
+                            compile_tier1(&bytes, &m, fi, CompileOptions { poison_upper_bits: true })
+                        } else {
+                            compile_function_tier2(&bytes, &m, fi, CompileOptions::default())
+                        }.unwrap_or_else(|e| panic!("compile {} {:?} {:?}: {}", tier_name, fi, p, e));
+                        all_cf.push(cf);
+                    }
+                    let mut func_refs = vec![0usize; m.num_imported_funcs as usize + all_cf.len()];
+                    for (li, cf) in all_cf.iter().enumerate() {
+                        func_refs[m.num_imported_funcs as usize + li] = cf.code.entry_ptr();
+                    }
                     let mem = m.memories.first().map(|mp| LinearMemory::new(mp.min_pages, mp.max_pages).unwrap());
                     let tbl = SimdUtfHelperTable::resolve();
                     let mut vmctx = VMContext::new(mem.as_ref(), core::ptr::null_mut(), &tbl);
-                    let val = unsafe { invoke_jit_i64(cf.code.entry_ptr(), &mut vmctx, 0, 0) }
+                    vmctx.func_refs_ptr = func_refs.as_ptr();
+                    let entry_ptr = func_refs[entry_fn.0 as usize];
+                    let val = unsafe { invoke_jit_i64(entry_ptr, &mut vmctx, 0, 0) }
                         .unwrap_or_else(|t| panic!("exec {} {:?}: {:?}", tier_name, p, t));
                     if let Some(ref exp) = expected {
                         assert_eq!(format!("result={}", val as i32), exp.trim(), "{} mismatch for {:?}", tier_name, p);

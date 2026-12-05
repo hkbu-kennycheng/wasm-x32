@@ -225,6 +225,254 @@ def gen_mem_subword():
     return build_module(bytes(body), with_memory=True), to_i32(acc)
 
 
+
+
+def build_multi_func_module(
+    extra_types: list[bytes],
+    func_type_indices: list[int],
+    bodies: list[bytes],
+    entry_local_idx: int,
+    with_memory: bool = False,
+) -> bytes:
+    """Build a multi-function Wasm module with bench::start (0), bench::end (1),
+    helper functions, and exported `_start`."""
+    w = bytearray(b"\x00asm\x01\x00\x00\x00")
+    # Type 0: () -> (), Type 1: () -> i32, followed by extra_types (2..)
+    all_types = [b"\x60\x00\x00", b"\x60\x00\x01\x7f"] + extra_types
+    types_payload = uleb128(len(all_types)) + b"".join(all_types)
+    w += section(1, types_payload)
+
+    imp = bytearray(b"\x02")
+    imp += encode_str("bench") + encode_str("start") + b"\x00\x00"
+    imp += encode_str("bench") + encode_str("end") + b"\x00\x00"
+    w += section(2, bytes(imp))
+
+    func_payload = uleb128(len(func_type_indices)) + b"".join(uleb128(ti) for ti in func_type_indices)
+    w += section(3, func_payload)
+
+    if with_memory:
+        w += section(5, b"\x01\x01\x01\x01")
+
+    entry_func_idx = 2 + entry_local_idx
+    if with_memory:
+        exp = bytearray(b"\x02")
+        exp += encode_str("memory") + b"\x02\x00"
+        exp += encode_str("_start") + b"\x00" + uleb128(entry_func_idx)
+    else:
+        exp = bytearray(b"\x01")
+        exp += encode_str("_start") + b"\x00" + uleb128(entry_func_idx)
+    w += section(7, bytes(exp))
+
+    code = bytearray(uleb128(len(bodies)))
+    for b in bodies:
+        code += uleb128(len(b)) + b
+    w += section(10, bytes(code))
+    return bytes(w)
+
+
+def rotl32(v: int, r: int) -> int:
+    v &= 0xFFFFFFFF
+    return ((v << r) | (v >> (32 - r))) & 0xFFFFFFFF
+
+
+def rotr32(v: int, r: int) -> int:
+    v &= 0xFFFFFFFF
+    return ((v >> r) | (v << (32 - r))) & 0xFFFFFFFF
+
+
+def rotr64(v: int, r: int) -> int:
+    v &= 0xFFFFFFFFFFFFFFFF
+    return ((v >> r) | (v << (64 - r))) & 0xFFFFFFFFFFFFFFFF
+
+
+def gen_chacha20_crypt():
+    """ChaCha20 ARX quarter-round crypto kernel with 6 locals, BCE memory & call inlining."""
+    n = 40_000
+    # Type 2: (i32, i32) -> i32
+    t_ii_i = b"\x60\x02\x7f\x7f\x01\x7f"
+    # Func 2: qr_rot16(d, a) = rotl(d ^ a, 16)
+    f_rot16 = b"\x00\x20\x00\x20\x01\x73\x41\x10\x77\x0b"
+    # Func 3: qr_rot12(b, c) = rotl(b ^ c, 12)
+    f_rot12 = b"\x00\x20\x00\x20\x01\x73\x41\x0c\x77\x0b"
+
+    # Func 4 (_start): locals 0=i, 1=acc, 2=a, 3=b, 4=c, 5=d (6 x i32)
+    body = bytearray()
+    body += b"\x01\x06\x7f"
+    # Initialize state seeds
+    body += b"\x41" + sleb128(0x61707865) + b"\x21\x02"  # a
+    body += b"\x41" + sleb128(0x3320646E) + b"\x21\x03"  # b
+    body += b"\x41" + sleb128(0x79622D32) + b"\x21\x04"  # c
+    body += b"\x41" + sleb128(0x6B206574) + b"\x21\x05"  # d
+    body += b"\x10\x00"  # call bench::start
+    body += b"\x02\x40\x03\x40"
+    body += b"\x20\x00\x41" + sleb128(n) + b"\x4f\x0d\x01"  # i >=u n -> br 1
+    # a += b; d = qr_rot16(d, a)
+    body += b"\x20\x02\x20\x03\x6a\x21\x02"
+    body += b"\x20\x05\x20\x02\x10\x02\x21\x05"
+    # c += d; b = qr_rot12(b, c)
+    body += b"\x20\x04\x20\x05\x6a\x21\x04"
+    body += b"\x20\x03\x20\x04\x10\x03\x21\x03"
+    # a += b; d = rotl(d ^ a, 8); c += d; b = rotl(b ^ c, 7)
+    body += b"\x20\x02\x20\x03\x6a\x21\x02"
+    body += b"\x20\x05\x20\x02\x73\x41\x08\x77\x21\x05"
+    body += b"\x20\x04\x20\x05\x6a\x21\x04"
+    body += b"\x20\x03\x20\x04\x73\x41\x07\x77\x21\x03"
+    # Store & reload masked word (BCE-eliminated!)
+    body += b"\x20\x00\x41" + sleb128(0xFF) + b"\x71\x41\x02\x74"  # (i & 0xFF) << 2
+    body += b"\x20\x02\x20\x05\x73\x36\x02\x00"  # i32.store(addr, a ^ d)
+    body += b"\x20\x01"
+    body += b"\x20\x00\x41" + sleb128(0xFF) + b"\x71\x41\x02\x74"
+    body += b"\x28\x02\x00\x6a\x21\x01"  # acc += i32.load(addr)
+    body += b"\x20\x00\x41\x01\x6a\x21\x00"  # i += 1
+    body += b"\x0c\x00\x0b\x0b"
+    body += b"\x10\x01"  # call bench::end
+    body += b"\x20\x01\x0b"
+
+    a, b, c, d = 0x61707865, 0x3320646E, 0x79622D32, 0x6B206574
+    acc = 0
+    for _ in range(n):
+        a = (a + b) & 0xFFFFFFFF
+        d = rotl32(d ^ a, 16)
+        c = (c + d) & 0xFFFFFFFF
+        b = rotl32(b ^ c, 12)
+        a = (a + b) & 0xFFFFFFFF
+        d = rotl32(d ^ a, 8)
+        c = (c + d) & 0xFFFFFFFF
+        b = rotl32(b ^ c, 7)
+        acc = (acc + (a ^ d)) & 0xFFFFFFFF
+    wasm = build_multi_func_module([t_ii_i], [2, 2, 1], [f_rot16, f_rot12, bytes(body)], 2, with_memory=True)
+    return wasm, to_i32(acc)
+
+
+def gen_sha256_hash():
+    """SHA-256 sigma0/sigma1 + 64-bit i64 mixing crypto kernel with call inlining & BCE."""
+    n = 50_000
+    # Type 2: (i32) -> i32
+    t_i_i = b"\x60\x01\x7f\x01\x7f"
+    # Func 2: sigma0(x) = rotr(x, 7) ^ rotr(x, 18) ^ (x >>u 3)
+    f_sigma0 = (
+        b"\x00"
+        b"\x20\x00\x41\x07\x78"
+        b"\x20\x00\x41\x12\x78\x73"
+        b"\x20\x00\x41\x03\x76\x73\x0b"
+    )
+    # Func 3: sigma1(x) = rotr(x, 17) ^ rotr(x, 19) ^ (x >>u 10)
+    f_sigma1 = (
+        b"\x00"
+        b"\x20\x00\x41\x11\x78"
+        b"\x20\x00\x41\x13\x78\x73"
+        b"\x20\x00\x41\x0a\x76\x73\x0b"
+    )
+
+    # Func 4 (_start): locals 0=i(i32), 1=w0(i32), 2=w1(i32), 3=h64(i64), 4=mix64(i64)
+    body = bytearray()
+    body += b"\x02\x03\x7f\x02\x7e"
+    body += b"\x41" + sleb128(0x6A09E667) + b"\x21\x01"  # w0
+    body += b"\x41" + sleb128(0x3C6EF372) + b"\x21\x02"  # w1
+    body += b"\x42" + sleb128(0x01234567) + b"\x21\x03"  # h64
+    body += b"\x10\x00"  # call bench::start
+    body += b"\x02\x40\x03\x40"
+    body += b"\x20\x00\x41" + sleb128(n) + b"\x4f\x0d\x01"
+    # w0 = sigma0(w0) + sigma1(w1) + i
+    body += b"\x20\x01\x10\x02\x20\x02\x10\x03\x6a\x20\x00\x6a\x21\x01"
+    # w1 = (w1 ^ w0) + 0x510E527F
+    body += b"\x20\x02\x20\x01\x73\x41" + sleb128(0x510E527F) + b"\x6a\x21\x02"
+    # mix64 = i64.extend_i32_u(w0) | (i64.extend_i32_u(w1) << 32)
+    body += b"\x20\x01\xad\x20\x02\xad\x42\x20\x86\x84\x21\x04"
+    # i64.store((i & 0xFF) << 3, mix64)
+    body += b"\x20\x00\x41" + sleb128(0xFF) + b"\x71\x41\x03\x74"
+    body += b"\x20\x04\x37\x03\x00"
+    # h64 = i64.rotr(h64 ^ i64.load((i & 0xFF) << 3), 13) + 0x9E3779B9
+    body += b"\x20\x03"
+    body += b"\x20\x00\x41" + sleb128(0xFF) + b"\x71\x41\x03\x74"
+    body += b"\x29\x03\x00\x85\x42\x0d\x8a\x42" + sleb128(0x1E3779B9) + b"\x7c\x21\x03"
+    body += b"\x20\x00\x41\x01\x6a\x21\x00"
+    body += b"\x0c\x00\x0b\x0b"
+    body += b"\x10\x01"  # call bench::end
+    body += b"\x20\x03\xa7\x0b"  # i32.wrap_i64(h64)
+
+    w0 = 0x6A09E667
+    w1 = 0x3C6EF372
+    h64 = 0x01234567
+    for i in range(n):
+        s0 = rotr32(w0, 7) ^ rotr32(w0, 18) ^ (w0 >> 3)
+        s1 = rotr32(w1, 17) ^ rotr32(w1, 19) ^ (w1 >> 10)
+        w0 = (s0 + s1 + i) & 0xFFFFFFFF
+        w1 = ((w1 ^ w0) + 0x510E527F) & 0xFFFFFFFF
+        mix64 = w0 | (w1 << 32)
+        h64 = (rotr64(h64 ^ mix64, 13) + 0x1E3779B9) & 0xFFFFFFFFFFFFFFFF
+    wasm = build_multi_func_module([t_i_i], [2, 2, 1], [f_sigma0, f_sigma1, bytes(body)], 2, with_memory=True)
+    return wasm, to_i32(h64 & 0xFFFFFFFF)
+
+
+def gen_lz_rle_scan():
+    """bz2-style RLE + pulldown-cmark-style markup scanner with if/else, local.tee, f32 & call inlining."""
+    buf_len = 16_384
+    passes = 4
+    total = buf_len * passes
+    # Type 2: (i32) -> i32
+    t_i_i = b"\x60\x01\x7f\x01\x7f"
+    # Func 2: is_markup(c) = (c == 35) | (c == 42) | (c == 95) | (c == 96)
+    f_is_markup = (
+        b"\x00"
+        b"\x20\x00\x41\x23\x46"
+        b"\x20\x00\x41\x2a\x46\x72"
+        b"\x20\x00\x41" + sleb128(95) + b"\x46\x72"
+        b"\x20\x00\x41" + sleb128(96) + b"\x46\x72\x0b"
+    )
+
+    # Func 3 (_start): locals 0=i(i32), 1=tokens(i32), 2=prev(i32), 3=run(i32), 4=ch(i32), 5=score(f32)
+    body = bytearray()
+    body += b"\x02\x05\x7f\x01\x7d"
+    # Pre-fill 16384-byte buffer BEFORE bench::start:
+    # mem[i] = 32 + ((i * 7 + (i >> 3)) & 0x3F)  (produces ASCII 32..95 including '#', '*', '_' & runs)
+    body += b"\x02\x40\x03\x40"
+    body += b"\x20\x00\x41" + sleb128(buf_len) + b"\x4f\x0d\x01"
+    body += b"\x20\x00"
+    body += b"\x20\x00\x41\x07\x6c\x20\x00\x41\x03\x76\x6a\x41\x3f\x71\x41\x20\x6a"
+    body += b"\x3a\x00\x00"
+    body += b"\x20\x00\x41\x01\x6a\x21\x00"
+    body += b"\x0c\x00\x0b\x0b"
+    body += b"\x41\x00\x21\x00"  # i = 0
+
+    body += b"\x10\x00"  # call bench::start
+    body += b"\x02\x40\x03\x40"
+    body += b"\x20\x00\x41" + sleb128(total) + b"\x4f\x0d\x01"
+    # ch = i32.load8_u(i & 0x3FFF)  (BCE-eliminated!)
+    body += b"\x20\x00\x41" + sleb128(buf_len - 1) + b"\x71\x2d\x00\x00\x22\x04"
+    # if (ch == prev) { run += 1 } else { prev = ch; run = 1 }
+    body += b"\x20\x02\x46\x04\x40"
+    body += b"\x20\x03\x41\x01\x6a\x21\x03"
+    body += b"\x05"
+    body += b"\x20\x04\x21\x02\x41\x01\x21\x03"
+    body += b"\x0b"
+    # if (is_markup(ch)) { tokens += run; score += f32.convert_i32_s(run) * 0.25f32 }
+    body += b"\x20\x04\x10\x02\x04\x40"
+    body += b"\x20\x01\x20\x03\x6a\x21\x01"
+    body += b"\x20\x05\x20\x03\xb2\x43" + struct.pack("<f", 0.25) + b"\x94\x92\x21\x05"
+    body += b"\x0b"
+    body += b"\x20\x00\x41\x01\x6a\x21\x00"
+    body += b"\x0c\x00\x0b\x0b"
+    body += b"\x10\x01"  # call bench::end
+    body += b"\x20\x01\x20\x05\xa8\x6a\x0b"  # tokens + i32.trunc_f32_s(score)
+
+    buf = [32 + (((i * 7) + (i >> 3)) & 0x3F) for i in range(buf_len)]
+    tokens, prev, run = 0, 0, 0
+    score = 0.0
+    for i in range(total):
+        ch = buf[i & (buf_len - 1)]
+        if ch == prev:
+            run += 1
+        else:
+            prev = ch
+            run = 1
+        if ch in (35, 42, 95, 96):
+            tokens = (tokens + run) & 0xFFFFFFFF
+            score = struct.unpack("<f", struct.pack("<f", score + float(run) * 0.25))[0]
+    wasm = build_multi_func_module([t_i_i], [2, 1], [f_is_markup, bytes(body)], 1, with_memory=True)
+    return wasm, to_i32((tokens + int(score)) & 0xFFFFFFFF)
+
+
 def main():
     out_dir = Path("benchmarks/sightglass")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -234,6 +482,9 @@ def main():
         ("f64-kernel", gen_f64_kernel),
         ("simd-v128", gen_simd_v128),
         ("mem-subword", gen_mem_subword),
+        ("chacha20-crypt", gen_chacha20_crypt),
+        ("sha256-hash", gen_sha256_hash),
+        ("lz-rle-scan", gen_lz_rle_scan),
     ]
     suite_lines = [
         "# Sightglass benchmark suite for wasm-x32 (Wasm 2.0 + SIMD)",
