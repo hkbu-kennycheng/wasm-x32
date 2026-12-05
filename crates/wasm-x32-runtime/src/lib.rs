@@ -791,6 +791,8 @@ global_asm!(
     "pop r9",
     "mov [r9], rax",
     "mov [r9 + 8], rdx",
+    "mov [r9 + 16], rcx",
+    "mov [r9 + 24], r8",
     "xor eax, eax",
     "pop r15",
     "pop r14",
@@ -939,6 +941,8 @@ global_asm!(
     "pop r9",
     "mov [r9], rax",
     "mov [r9 + 8], rdx",
+    "mov [r9 + 16], rcx",
+    "mov [r9 + 24], r8",
     "xor eax, eax",
     "pop r15",
     "pop r14",
@@ -1000,10 +1004,10 @@ pub unsafe fn invoke_jit_args_raw(
     entry_ptr: usize,
     vmctx: &mut VMContext,
     args: &[i64],
-) -> Result<[i64; 2], TrapCode> {
+) -> Result<[i64; 4], TrapCode> {
     install_signal_handlers();
     let mut jmp_buf = TrapJumpBuf::default();
-    let mut out_res: [i64; 2] = [0, 0];
+    let mut out_res: [i64; 4] = [0; 4];
 
     TLS_JMP_BUF.with(|p| p.set(&mut jmp_buf as *mut TrapJumpBuf));
     TLS_TRAP_CODE.with(|c| c.set(0));

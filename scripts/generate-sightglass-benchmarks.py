@@ -527,6 +527,47 @@ def gen_simd_f32x4_mem():
     return build_module(bytes(body), with_memory=True), to_i32(acc)
 
 
+
+
+def gen_tail_call_fmix():
+    """Tail-recursive crypto-style bit-mixing kernel exercising Tier-2 return_call TCO."""
+    t_ii_i = b"\x60\x02\x7f\x7f\x01\x7f"  # type 2: (i32, i32) -> i32
+
+    # func 2: tail_fmix(n: i32, acc: i32) -> i32
+    f_tail = bytearray(b"\x00")  # 0 extra locals
+    f_tail += b"\x20\x00\x04\x40"  # if n != 0
+    f_tail += b"\x20\x00\x41\x01\x6b"  # n - 1
+    f_tail += b"\x20\x01\x20\x00\x6a\x41\x07\x77"  # rotl(acc + n, 7)
+    f_tail += b"\x20\x00\x41" + sleb128(to_i32(0x9E3779B9)) + b"\x6c"  # n * 0x9e3779b9
+    f_tail += b"\x73"  # xor
+    f_tail += b"\x12\x02"  # return_call 2 (self)
+    f_tail += b"\x0b"  # end if
+    f_tail += b"\x20\x01\x0b"  # return acc
+
+    # func 3: _start() -> i32: 25 rounds * 8000 tail-call steps = 200,000 mixing rounds
+    rounds = 25
+    depth = 8_000
+    body = bytearray(b"\x01\x02\x7f")  # local 0 = r, local 1 = acc
+    body += b"\x10\x00"  # call bench::start
+    body += b"\x41" + sleb128(0x12345678) + b"\x21\x01"  # acc = 0x12345678
+    body += b"\x02\x40\x03\x40"
+    body += b"\x20\x00\x41" + sleb128(rounds) + b"\x4f\x0d\x01"
+    body += b"\x41" + sleb128(depth) + b"\x20\x01\x10\x02\x21\x01"  # acc = tail_fmix(depth, acc)
+    body += b"\x20\x00\x41\x01\x6a\x21\x00"  # r += 1
+    body += b"\x0c\x00\x0b\x0b"
+    body += b"\x10\x01"  # call bench::end
+    body += b"\x20\x01\x0b"
+
+    acc = 0x12345678
+    for _ in range(rounds):
+        for n in range(depth, 0, -1):
+            s = (acc + n) & 0xFFFFFFFF
+            rot = ((s << 7) | (s >> 25)) & 0xFFFFFFFF
+            acc = (rot ^ ((n * 0x9E3779B9) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    wasm = build_multi_func_module([t_ii_i], [2, 1], [bytes(f_tail), bytes(body)], 1, with_memory=False)
+    return wasm, to_i32(acc)
+
+
 def main():
     out_dir = Path("benchmarks/sightglass")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -540,6 +581,7 @@ def main():
         ("sha256-hash", gen_sha256_hash),
         ("lz-rle-scan", gen_lz_rle_scan),
         ("simd-f32x4-mem", gen_simd_f32x4_mem),
+        ("tail-call-fmix", gen_tail_call_fmix),
     ]
     suite_lines = [
         "# Sightglass benchmark suite for wasm-x32 (Wasm 2.0 + SIMD)",

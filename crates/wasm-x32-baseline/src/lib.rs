@@ -563,8 +563,8 @@ pub fn compile_function(
     let fn_end = a.create_label();
     let fn_start = a.create_label();
     a.bind_label(fn_start);
-    if ftype.results.len() > 2
-        || (ftype.results.len() == 2 && ftype.results.iter().any(|v| *v == ValType::V128))
+    if ftype.results.len() > 4
+        || (ftype.results.len() >= 2 && ftype.results.iter().any(|v| *v == ValType::V128))
     {
         return Err("multi-value function results >2 not supported".into());
     }
@@ -755,7 +755,7 @@ pub fn compile_function(
                     }
                 }
                 0x0C | 0x0D | 0x10 | 0x12 | 0x20..=0x26 | 0x3F | 0x40 => { let _ = r.read_u32_leb()?; }
-                0x11 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
+                0x11 | 0x13 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
                 0x0E => {
                     let count = r.read_u32_leb()?;
                     for _ in 0..=count { let _ = r.read_u32_leb()?; }
@@ -992,7 +992,7 @@ pub fn compile_function(
                     let callee_ty = module
                         .func_type_of(FuncIdx(target_fn))
                         .ok_or_else(|| format!("missing callee type for func {}", target_fn))?;
-                    if callee_ty.results.len() > 2
+                    if callee_ty.results.len() > 4
                         || callee_ty.params.iter().any(|v| matches!(v, ValType::V128))
                         || callee_ty.results.iter().any(|v| matches!(v, ValType::V128))
                     {
@@ -1027,11 +1027,9 @@ pub fn compile_function(
                     if n > 2 {
                         a.add_ri64(Gpr::Rsp, ((2 * n - 2) * 8) as i32);
                     }
-                    if callee_ty.results.len() == 1 {
-                        a.push(Gpr::Rax);
-                    } else if callee_ty.results.len() == 2 {
-                        a.push(Gpr::Rax);
-                        a.push(Gpr::Rdx);
+                    let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
+                    for &reg in &ret_regs[..callee_ty.results.len()] {
+                        a.push(reg);
                     }
                     stack_height = stack_height.saturating_sub(n) + callee_ty.results.len();
                 } else {
@@ -1044,7 +1042,7 @@ pub fn compile_function(
                 let callee_ty = module
                     .func_type_of(FuncIdx(target_fn))
                     .ok_or_else(|| format!("missing callee type for return_call {}", target_fn))?;
-                if callee_ty.results.len() > 2
+                if callee_ty.results.len() > 4
                     || callee_ty.params.iter().any(|v| matches!(v, ValType::V128))
                     || callee_ty.results.iter().any(|v| matches!(v, ValType::V128))
                 {
@@ -1079,11 +1077,9 @@ pub fn compile_function(
                 if n > 2 {
                     a.add_ri64(Gpr::Rsp, ((2 * n - 2) * 8) as i32);
                 }
-                if callee_ty.results.len() == 1 {
-                    a.push(Gpr::Rax);
-                } else if callee_ty.results.len() == 2 {
-                    a.push(Gpr::Rax);
-                    a.push(Gpr::Rdx);
+                let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
+                for &reg in &ret_regs[..callee_ty.results.len()] {
+                    a.push(reg);
                 }
                 let fn_frame = ctrl[0];
                 emit_unwind_and_jmp(&mut a, &fn_frame);
@@ -1120,7 +1116,7 @@ pub fn compile_function(
                     .types
                     .get(type_idx as usize)
                     .ok_or_else(|| format!("invalid call_indirect type {}", type_idx))?;
-                if callee_ty.results.len() > 2
+                if callee_ty.results.len() > 4
                     || callee_ty.params.iter().any(|v| matches!(v, ValType::V128))
                     || callee_ty.results.iter().any(|v| matches!(v, ValType::V128))
                 {
@@ -1159,13 +1155,66 @@ pub fn compile_function(
                 if n > 2 {
                     a.add_ri64(Gpr::Rsp, ((2 * n - 2) * 8) as i32);
                 }
-                if callee_ty.results.len() == 1 {
-                    a.push(Gpr::Rax);
-                } else if callee_ty.results.len() == 2 {
-                    a.push(Gpr::Rax);
-                    a.push(Gpr::Rdx);
+                let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
+                for &reg in &ret_regs[..callee_ty.results.len()] {
+                    a.push(reg);
                 }
                 stack_height = stack_height.saturating_sub(n + 1) + callee_ty.results.len();
+            }
+            0x13 => {
+                // return_call_indirect type_idx table_idx (tail-call proposal)
+                let type_idx = r.read_u32_leb()?;
+                let table_idx = r.read_u32_leb()?;
+                let callee_ty = module
+                    .types
+                    .get(type_idx as usize)
+                    .ok_or_else(|| format!("invalid return_call_indirect type {}", type_idx))?;
+                if callee_ty.results.len() > 4
+                    || callee_ty.params.iter().any(|v| matches!(v, ValType::V128))
+                    || callee_ty.results.iter().any(|v| matches!(v, ValType::V128))
+                {
+                    return Err(format!("unsupported return_call_indirect signature type {}", type_idx));
+                }
+                let type_hash = callee_ty.canonical_hash();
+                indirect_type_hashes.push(type_hash);
+                a.pop(Gpr::Rcx); // elem_idx
+                a.mov_ri64(Gpr::Rdx, type_hash);
+                a.mov_ri32(Gpr::Rsi, table_idx as i32);
+                a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                a.call_external(wasm_x32_resolve_call_indirect as *const () as usize);
+                a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                a.xor_rr32(Gpr::R11, Gpr::R11);
+                a.cmp_rr64(Gpr::Rax, Gpr::R11);
+                a.jcc(Cond::E, trap_indirect);
+                need_indirect_stub = true;
+                a.mov_rr64(Gpr::R10, Gpr::Rax);
+                let n = callee_ty.params.len();
+                if n == 1 {
+                    a.pop(Gpr::Rdi);
+                } else if n == 2 {
+                    a.pop(Gpr::Rsi);
+                    a.pop(Gpr::Rdi);
+                } else if n > 2 {
+                    a.mov_rm64(Gpr::Rdi, Gpr::Rsp, ((n - 1) * 8) as i32);
+                    a.mov_rm64(Gpr::Rsi, Gpr::Rsp, ((n - 2) * 8) as i32);
+                    for j in 0..(n - 2) {
+                        a.mov_rm64(Gpr::Rax, Gpr::Rsp, (2 * j * 8) as i32);
+                        a.push(Gpr::Rax);
+                    }
+                }
+                a.call_reg(Gpr::R10);
+                if n > 2 {
+                    a.add_ri64(Gpr::Rsp, ((2 * n - 2) * 8) as i32);
+                }
+                let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
+                for &reg in &ret_regs[..callee_ty.results.len()] {
+                    a.push(reg);
+                }
+                let fn_frame = ctrl[0];
+                emit_unwind_and_jmp(&mut a, &fn_frame);
+                unreachable_code = true;
             }
             0x1A => {
                 if last_was_v128 {
@@ -2558,11 +2607,11 @@ pub fn compile_function(
     if ftype.results.first() == Some(&ValType::V128) {
         a.pop(Gpr::Rax);
         a.pop(Gpr::Rdx);
-    } else if ftype.results.len() == 2 {
-        a.pop(Gpr::Rdx);
-        a.pop(Gpr::Rax);
-    } else if ftype.results.len() == 1 {
-        a.pop(Gpr::Rax);
+    } else if !ftype.results.is_empty() && ftype.results.len() <= 4 {
+        let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
+        for &reg in ret_regs[..ftype.results.len()].iter().rev() {
+            a.pop(reg);
+        }
     } else {
         a.xor_rr32(Gpr::Rax, Gpr::Rax);
     }

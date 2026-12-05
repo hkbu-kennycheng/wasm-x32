@@ -1022,11 +1022,18 @@ fn emit_t2_body(
                 }
             }
             0x12 => {
-                // Tier-2 Self-Tail-Call Optimization: turn `return_call $self` into O(1)-stack `jmp fn_start`!
+                // Tier-2 Self-Tail-Call Optimization: turn `return_call $self` (top-level or inlined) into O(1)-stack `jmp fn_start`!
                 let target_fn = r.read_u32_leb()?;
-                if inline_depth != 0 || active_funcs.first().copied() != Some(target_fn) {
+                if active_funcs.last().copied() != Some(target_fn) {
                     return Err("non-self return_call fallback".into());
                 }
+                let fn_start_label = ctx
+                    .ctrl
+                    .iter()
+                    .rev()
+                    .find(|f| matches!(f.kind, T2BlockKind::Func | T2BlockKind::InlinedFunc))
+                    .ok_or("no enclosing func frame for return_call")?
+                    .start_label;
                 let ftype = ctx.module.func_type_of(FuncIdx(target_fn)).ok_or("no self type")?;
                 let n = ftype.params.len();
                 let mut args = Vec::with_capacity(n);
@@ -1036,29 +1043,35 @@ fn emit_t2_body(
                 args.reverse();
                 // Materialize any arg that references a param local before overwriting params
                 for i in 0..n {
-                    if matches!(args[i], VVal::LocalI32(l) if l < n) {
+                    if matches!(args[i], VVal::LocalI32(l) if l >= local_base && l < local_base + n) {
                         let tmp = ctx.alloc_gpr(&[])?;
                         ctx.materialize_i32(args[i], tmp)?;
                         args[i] = VVal::GprI32(tmp, None);
-                    } else if matches!(args[i], VVal::LocalI64(l) if l < n) {
+                    } else if matches!(args[i], VVal::LocalI64(l) if l >= local_base && l < local_base + n) {
                         let tmp = ctx.alloc_gpr(&[])?;
                         ctx.materialize_i64(args[i], tmp)?;
                         args[i] = VVal::GprI64(tmp);
                     }
                 }
                 for (pi, arg_v) in args.into_iter().enumerate() {
-                    ctx.store_local(pi, arg_v)?;
+                    ctx.store_local(local_base + pi, arg_v)?;
                 }
                 ctx.clear_all_bounds();
-                ctx.a.jmp(ctx.ctrl[0].start_label);
-                // After unconditional tail jump, if function expects a result, push dummy so following `end` balances
-                if let Some(&rt) = ftype.results.first() {
-                    match rt {
-                        ValType::I32 => ctx.vstack.push(VVal::ConstI32(0)),
-                        ValType::I64 => ctx.vstack.push(VVal::ConstI64(0)),
-                        ValType::F32 => ctx.vstack.push(VVal::ConstF32(0)),
-                        ValType::F64 => ctx.vstack.push(VVal::ConstF64(0)),
-                        _ => {}
+                ctx.a.jmp(fn_start_label);
+                // Only push a dummy result if the immediate enclosing frame is the function itself (not a void if/block).
+                let in_func_frame = matches!(
+                    ctx.ctrl.last().map(|f| f.kind),
+                    Some(T2BlockKind::Func | T2BlockKind::InlinedFunc)
+                );
+                if in_func_frame {
+                    if let Some(&rt) = ftype.results.first() {
+                        match rt {
+                            ValType::I32 => ctx.vstack.push(VVal::ConstI32(0)),
+                            ValType::I64 => ctx.vstack.push(VVal::ConstI64(0)),
+                            ValType::F32 => ctx.vstack.push(VVal::ConstF32(0)),
+                            ValType::F64 => ctx.vstack.push(VVal::ConstF64(0)),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -3041,7 +3054,6 @@ mod tests {
             0x20, 0x00, 0x41, 0x01, 0x6B, // n - 1
             0x20, 0x01, 0x20, 0x00, 0x6A, // acc + n
             0x12, 0x00, // return_call 0
-            0x1A, // drop dummy result after tail jump
             0x0B, // end if
             0x20, 0x01, // return acc
             0x0B,
