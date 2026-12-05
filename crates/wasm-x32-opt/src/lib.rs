@@ -2733,7 +2733,7 @@ mod tests {
         let func_refs = [t1_h.code.entry_ptr(), t1_m.code.entry_ptr()];
         let tbl = SimdUtfHelperTable::resolve();
         let mut vmctx1 = VMContext::new(None, core::ptr::null_mut(), &tbl);
-        vmctx1.func_refs_ptr = func_refs.as_ptr();
+        vmctx1.func_refs_ptr = func_refs.as_ptr() as usize;
         let mut vmctx2 = VMContext::new(None, core::ptr::null_mut(), &tbl);
 
         let r1 = unsafe { invoke_jit_i64(t1_m.code.entry_ptr(), &mut vmctx1, 0, 0) }.unwrap();

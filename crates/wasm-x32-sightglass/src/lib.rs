@@ -332,7 +332,7 @@ pub unsafe extern "C" fn wasm_bench_instantiate(state: *const c_void) -> i32 {
     }
     let simdutf_table = Box::new(SimdUtfHelperTable::resolve());
     let mut vmctx = VMContext::new(memory.as_ref(), globals_ptr, &*simdutf_table);
-    vmctx.func_refs_ptr = func_refs.as_ptr();
+    vmctx.func_refs_ptr = func_refs.as_ptr() as usize;
     (st.instantiation_end)(st.instantiation_timer);
 
     st.instance = Some(BenchInstance {
@@ -609,7 +609,7 @@ mod tests {
                     let mem = m.memories.first().map(|mp| LinearMemory::new(mp.min_pages, mp.max_pages).unwrap());
                     let tbl = SimdUtfHelperTable::resolve();
                     let mut vmctx = VMContext::new(mem.as_ref(), core::ptr::null_mut(), &tbl);
-                    vmctx.func_refs_ptr = func_refs.as_ptr();
+                    vmctx.func_refs_ptr = func_refs.as_ptr() as usize;
                     let entry_ptr = func_refs[entry_fn.0 as usize];
                     let val = unsafe { invoke_jit_i64(entry_ptr, &mut vmctx, 0, 0) }
                         .unwrap_or_else(|t| panic!("exec {} {:?}: {:?}", tier_name, p, t));
