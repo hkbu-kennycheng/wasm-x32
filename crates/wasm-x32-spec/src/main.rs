@@ -326,6 +326,11 @@ fn run_wast_file(path: &Path) -> FileStats {
             }
             WastDirective::AssertTrap { span, exec, message } => {
                 let WastExecute::Invoke(invoke) = exec else {
+                    for inst in named.values_mut() {
+                        if inst.has_mutable_state() {
+                            inst.tainted = true;
+                        }
+                    }
                     stats.skipped += 1;
                     continue;
                 };
@@ -334,7 +339,12 @@ fn run_wast_file(path: &Path) -> FileStats {
                     continue;
                 };
                 match inst.invoke(invoke.name, &invoke.args) {
-                    InvokeOutcome::Skipped => stats.skipped += 1,
+                    InvokeOutcome::Skipped => {
+                        if inst.has_mutable_state() {
+                            inst.tainted = true;
+                        }
+                        stats.skipped += 1;
+                    }
                     InvokeOutcome::Trap(_) => stats.passed += 1,
                     InvokeOutcome::Ok(val, _) => {
                         let (line, _) = span.linecol_in(&src);
