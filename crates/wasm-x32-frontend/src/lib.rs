@@ -642,7 +642,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             info.elem_segments.push(ElemSegment {
                                 table_idx: 0,
                                 offset: 0,
-                                func_indices: funcs,
+                                func_indices: if flags == 3 { Vec::new() } else { funcs },
                                 is_passive: true,
                             });
                         }
@@ -703,7 +703,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             info.elem_segments.push(ElemSegment {
                                 table_idx,
                                 offset,
-                                func_indices: funcs,
+                                func_indices: if flags == 7 { Vec::new() } else { funcs },
                                 is_passive,
                             });
                         }

@@ -443,7 +443,11 @@ fn run_wast_file(path: &Path) -> FileStats {
                 if let Some(bytes) = src_wasm {
                     if let Ok(kept) = SpecInstance::from_wasm(bytes, &registered_funcs) {
                         for (exp_name, &fi) in &kept.exports {
-                            if kept.all_callees_ready(fi.0) {
+                            let is_leaf = matches!(
+                                kept.compiled.get(&fi.0),
+                                Some(Ok(cf)) if cf.callees.is_empty() && cf.indirect_type_hashes.is_empty()
+                            );
+                            if is_leaf {
                                 let ptr = kept._func_refs.get(fi.0 as usize).copied().unwrap_or(0);
                                 let hash = kept._tables.func_type_hashes.get(fi.0 as usize).copied().unwrap_or(0);
                                 if ptr != 0 {
