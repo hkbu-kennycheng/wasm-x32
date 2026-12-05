@@ -1252,8 +1252,8 @@ pub extern "C" fn wasm_x32_table_grow(
     vmctx: *mut VMContext,
     table_idx: u32,
     init_val: i64,
-    delta: u32,
-) -> i32 {
+    delta: u64,
+) -> i64 {
     if vmctx.is_null() { return -1; }
     let ctx = unsafe { &*vmctx };
     if ctx.tables_ptr == 0 { return -1; }
@@ -1261,7 +1261,7 @@ pub extern "C" fn wasm_x32_table_grow(
     let max_opt = rt.table_max.get(table_idx as usize).copied().flatten();
     let Some(tbl) = rt.tables.get_mut(table_idx as usize) else { return -1; };
     let old_len = tbl.len() as u64;
-    let new_len = match old_len.checked_add(delta as u64) {
+    let new_len = match old_len.checked_add(delta) {
         Some(n) => n,
         None => return -1,
     };
@@ -1275,7 +1275,7 @@ pub extern "C" fn wasm_x32_table_grow(
     }
     let fill_v = if init_val == -1i64 { u32::MAX } else { init_val as u32 };
     tbl.resize(new_len as usize, fill_v);
-    old_len as i32
+    old_len as i64
 }
 
 pub extern "C" fn wasm_x32_table_fill(
