@@ -1,5 +1,3 @@
-mod simd;
-
 //! Tier-1 single-pass streaming baseline JIT compiler targeting Linux x32 / x86_64.
 //!
 //! Register conventions (matching `enter_wasm_trampoline` in `wasm-x32-runtime`):
@@ -25,6 +23,8 @@ use wasm_x32_asm::{Assembler, Cond, Gpr, Label, TrapCode, Xmm};
 use wasm_x32_frontend::{FuncIdx, ImportKind, ModuleInfo, ValType};
 use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_resolve_call_indirect, ExecutableCode, VMContext};
 use wasm_x32_simdutf::x32_simdutf_validate_utf8;
+
+mod simd;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CompileOptions {
@@ -748,111 +748,17 @@ pub fn compile_function(
                     }
                 }
                 0xFD => {
-                let simd_op = r.read_u32_leb()?;
-                match simd_op {
-                    0 => {
-                        let align = r.read_u32_leb()?;
-                        if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
-                        let offset = r.read_u32_leb()?;
-                        a.pop(Gpr::R11);
-                        let disp = emit_mem_check(&mut a, offset, 16, &mut need_oob_stub);
-                        a.mov_rm64_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp + 8);
-                        a.push(Gpr::Rax);
-                        a.mov_rm64_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp);
-                        a.push(Gpr::Rax);
-                        stack_height += 1;
-                        last_was_v128 = true;
+                    let simd_op = r.read_u32_leb()?;
+                    match simd_op {
+                        0 | 11 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
+                        12 => { let _ = r.read_bytes(16)?; }
+                        15..=20 => {}
+                        21 | 22 | 24 | 25 | 27 | 29 | 31 | 33 => { let _ = r.read_u8()?; }
+                        op if simd::is_supported_unop(op) || simd::is_supported_binop(op) || simd::is_supported_v128_to_i32(op) => {}
+                        other => return Err(format!("unsupported simd128 opcode 0xFD {}", other)),
                     }
-                    11 => {
-                        let align = r.read_u32_leb()?;
-                        if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
-                        let offset = r.read_u32_leb()?;
-                        a.pop(Gpr::Rax);
-                        a.pop(Gpr::Rcx);
-                        a.pop(Gpr::R11);
-                        stack_height = stack_height.saturating_sub(3);
-                        let disp = emit_mem_check(&mut a, offset, 16, &mut need_oob_stub);
-                        a.mov_mr64_idx(Gpr::R14, Gpr::R11, disp, Gpr::Rax);
-                        a.mov_mr64_idx(Gpr::R14, Gpr::R11, disp + 8, Gpr::Rcx);
-                        last_was_v128 = false;
-                    }
-                    12 => {
-                        let imm = r.read_bytes(16)?;
-                        let lo = u64::from_le_bytes(imm[0..8].try_into().unwrap());
-                        let hi = u64::from_le_bytes(imm[8..16].try_into().unwrap());
-                        a.mov_ri64(Gpr::Rax, hi);
-                        a.push(Gpr::Rax);
-                        a.mov_ri64(Gpr::Rax, lo);
-                        a.push(Gpr::Rax);
-                        stack_height += 2;
-                        last_was_v128 = true;
-                    }
-                    15..=20 => {
-                        a.pop(Gpr::Rsi);
-                        a.sub_ri64(Gpr::Rsp, 16);
-                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp);
-                        a.mov_ri32(Gpr::Rdi, simd_op as i32);
-                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
-                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
-                        a.call_external(simd::simd_splat as *const () as usize);
-                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
-                        stack_height += 1;
-                        last_was_v128 = true;
-                    }
-                    21 | 22 | 24 | 25 | 27 | 29 | 31 | 33 => {
-                        let lane = r.read_u8()?;
-                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp);
-                        a.mov_ri32(Gpr::Rsi, lane as i32);
-                        a.mov_ri32(Gpr::Rdi, simd_op as i32);
-                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
-                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
-                        a.call_external(simd::simd_extract_lane as *const () as usize);
-                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
-                        a.add_ri64(Gpr::Rsp, 16);
-                        a.push(Gpr::Rax);
-                        stack_height = stack_height.saturating_sub(1);
-                        last_was_v128 = false;
-                    }
-                    op if simd::is_supported_unop(op) => {
-                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp);
-                        a.mov_rr64(Gpr::Rsi, Gpr::Rsp);
-                        a.mov_ri32(Gpr::Rdi, op as i32);
-                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
-                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
-                        a.call_external(simd::simd_unop as *const () as usize);
-                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
-                        last_was_v128 = true;
-                    }
-                    op if simd::is_supported_binop(op) => {
-                        a.mov_rr64(Gpr::Rsi, Gpr::Rsp);
-                        a.add_ri64(Gpr::Rsi, 16);
-                        a.mov_rr64(Gpr::Rcx, Gpr::Rsi);
-                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp);
-                        a.mov_ri32(Gpr::Rdi, op as i32);
-                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
-                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
-                        a.call_external(simd::simd_binop as *const () as usize);
-                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
-                        a.add_ri64(Gpr::Rsp, 16);
-                        stack_height = stack_height.saturating_sub(2);
-                        last_was_v128 = true;
-                    }
-                    op if simd::is_supported_v128_to_i32(op) => {
-                        a.mov_rr64(Gpr::Rsi, Gpr::Rsp);
-                        a.mov_ri32(Gpr::Rdi, op as i32);
-                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
-                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
-                        a.call_external(simd::simd_v128_to_i32 as *const () as usize);
-                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
-                        a.add_ri64(Gpr::Rsp, 16);
-                        a.push(Gpr::Rax);
-                        stack_height = stack_height.saturating_sub(1);
-                        last_was_v128 = false;
-                    }
-                    other => return Err(format!("unsupported simd128 opcode 0xFD {}", other)),
                 }
-            }
-            other => return Err(format!("unsupported Wasm opcode 0x{:02X}", other)),
+                other => return Err(format!("unsupported Wasm opcode 0x{:02X}", other)),
             }
             continue;
         }
@@ -2087,127 +1993,106 @@ pub fn compile_function(
                 }
             }
             0xFD => {
-                // SIMD128 prefix
                 let simd_op = r.read_u32_leb()?;
-                let xmm_reg = |d: u8| -> Xmm {
-                    match d {
-                        0 => Xmm::Xmm0,
-                        1 => Xmm::Xmm1,
-                        2 => Xmm::Xmm2,
-                        3 => Xmm::Xmm3,
-                        4 => Xmm::Xmm4,
-                        5 => Xmm::Xmm5,
-                        6 => Xmm::Xmm6,
-                        7 => Xmm::Xmm7,
-                        _ => Xmm::Xmm8,
-                    }
-                };
                 match simd_op {
                     0 => {
-                        // v128.load
                         let align = r.read_u32_leb()?;
                         if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
                         let offset = r.read_u32_leb()?;
                         a.pop(Gpr::R11);
-                        stack_height = stack_height.saturating_sub(1);
                         let disp = emit_mem_check(&mut a, offset, 16, &mut need_oob_stub);
-                        let dst = xmm_reg(xmm_depth);
-                        a.movdqu_load_idx(dst, Gpr::R14, Gpr::R11, disp);
-                        xmm_depth += 1;
-                    }
-                    11 => {
-                        // v128.store
-                        let align = r.read_u32_leb()?;
-                        if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
-                        let offset = r.read_u32_leb()?;
-                        xmm_depth = xmm_depth.saturating_sub(1);
-                        let src = xmm_reg(xmm_depth);
-                        a.pop(Gpr::R11);
-                        stack_height = stack_height.saturating_sub(1);
-                        let disp = emit_mem_check(&mut a, offset, 16, &mut need_oob_stub);
-                        a.movdqu_store_idx(Gpr::R14, Gpr::R11, disp, src);
-                    }
-                    12 => {
-                        // v128.const (16 immediate bytes)
-                        let imm: [u8; 16] = r.read_bytes(16)?.try_into().unwrap();
-                        let dst = xmm_reg(xmm_depth);
-                        a.movdqa_const(dst, imm);
-                        xmm_depth += 1;
-                    }
-                    14 => {
-                        // i8x16.swizzle -> pshufb
-                        xmm_depth = xmm_depth.saturating_sub(1);
-                        let rhs = xmm_reg(xmm_depth);
-                        let lhs = xmm_reg(xmm_depth - 1);
-                        a.pshufb(lhs, rhs);
-                    }
-                    27 => {
-                        // i32x4.extract_lane
-                        let lane = r.read_u8()?;
-                        if lane != 0 {
-                            return Err("i32x4.extract_lane lane != 0 not supported".into());
-                        }
-                        xmm_depth = xmm_depth.saturating_sub(1);
-                        let src = xmm_reg(xmm_depth);
-                        a.movd_gpr_xmm(Gpr::Rax, src);
+                        a.mov_rm64_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp + 8);
+                        a.push(Gpr::Rax);
+                        a.mov_rm64_idx(Gpr::Rax, Gpr::R14, Gpr::R11, disp);
                         a.push(Gpr::Rax);
                         stack_height += 1;
+                        last_was_v128 = true;
                     }
-                    174 => {
-                        // i32x4.add
-                        xmm_depth = xmm_depth.saturating_sub(1);
-                        let rhs = xmm_reg(xmm_depth);
-                        let lhs = xmm_reg(xmm_depth - 1);
-                        a.paddd(lhs, rhs);
+                    11 => {
+                        let align = r.read_u32_leb()?;
+                        if (align & 0x40) != 0 { return Err("multi-memory not supported".into()); }
+                        let offset = r.read_u32_leb()?;
+                        a.pop(Gpr::Rax);
+                        a.pop(Gpr::Rcx);
+                        a.pop(Gpr::R11);
+                        stack_height = stack_height.saturating_sub(3);
+                        let disp = emit_mem_check(&mut a, offset, 16, &mut need_oob_stub);
+                        a.mov_mr64_idx(Gpr::R14, Gpr::R11, disp, Gpr::Rax);
+                        a.mov_mr64_idx(Gpr::R14, Gpr::R11, disp + 8, Gpr::Rcx);
+                        last_was_v128 = false;
                     }
-                    177 => {
-                        // i32x4.sub
-                        xmm_depth = xmm_depth.saturating_sub(1);
-                        let rhs = xmm_reg(xmm_depth);
-                        let lhs = xmm_reg(xmm_depth - 1);
-                        a.psubd(lhs, rhs);
+                    12 => {
+                        let imm = r.read_bytes(16)?;
+                        let lo = u64::from_le_bytes(imm[0..8].try_into().unwrap());
+                        let hi = u64::from_le_bytes(imm[8..16].try_into().unwrap());
+                        a.mov_ri64(Gpr::Rax, hi);
+                        a.push(Gpr::Rax);
+                        a.mov_ri64(Gpr::Rax, lo);
+                        a.push(Gpr::Rax);
+                        stack_height += 2;
+                        last_was_v128 = true;
                     }
-                    181 => {
-                        // i32x4.mul
-                        xmm_depth = xmm_depth.saturating_sub(1);
-                        let rhs = xmm_reg(xmm_depth);
-                        let lhs = xmm_reg(xmm_depth - 1);
-                        a.pmulld(lhs, rhs);
+                    15..=20 => {
+                        a.pop(Gpr::Rsi);
+                        a.sub_ri64(Gpr::Rsp, 16);
+                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp);
+                        a.mov_ri32(Gpr::Rdi, simd_op as i32);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(simd::simd_splat as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        stack_height += 1;
+                        last_was_v128 = true;
                     }
-                    228 => {
-                        // f32x4.add
-                        xmm_depth = xmm_depth.saturating_sub(1);
-                        let rhs = xmm_reg(xmm_depth);
-                        let lhs = xmm_reg(xmm_depth - 1);
-                        a.addps(lhs, rhs);
+                    21 | 22 | 24 | 25 | 27 | 29 | 31 | 33 => {
+                        let lane = r.read_u8()?;
+                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp);
+                        a.mov_ri32(Gpr::Rsi, lane as i32);
+                        a.mov_ri32(Gpr::Rdi, simd_op as i32);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(simd::simd_extract_lane as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.add_ri64(Gpr::Rsp, 16);
+                        a.push(Gpr::Rax);
+                        stack_height = stack_height.saturating_sub(1);
+                        last_was_v128 = false;
                     }
-                    230 => {
-                        // f32x4.mul
-                        xmm_depth = xmm_depth.saturating_sub(1);
-                        let rhs = xmm_reg(xmm_depth);
-                        let lhs = xmm_reg(xmm_depth - 1);
-                        a.mulps(lhs, rhs);
+                    op if simd::is_supported_unop(op) => {
+                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp);
+                        a.mov_rr64(Gpr::Rsi, Gpr::Rsp);
+                        a.mov_ri32(Gpr::Rdi, op as i32);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(simd::simd_unop as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        last_was_v128 = true;
                     }
-                    78 => {
-                        // v128.and
-                        xmm_depth = xmm_depth.saturating_sub(1);
-                        let rhs = xmm_reg(xmm_depth);
-                        let lhs = xmm_reg(xmm_depth - 1);
-                        a.pand(lhs, rhs);
+                    op if simd::is_supported_binop(op) => {
+                        a.mov_rr64(Gpr::Rsi, Gpr::Rsp);
+                        a.add_ri64(Gpr::Rsi, 16);
+                        a.mov_rr64(Gpr::Rcx, Gpr::Rsi);
+                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp);
+                        a.mov_ri32(Gpr::Rdi, op as i32);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(simd::simd_binop as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.add_ri64(Gpr::Rsp, 16);
+                        stack_height = stack_height.saturating_sub(2);
+                        last_was_v128 = true;
                     }
-                    80 => {
-                        // v128.or
-                        xmm_depth = xmm_depth.saturating_sub(1);
-                        let rhs = xmm_reg(xmm_depth);
-                        let lhs = xmm_reg(xmm_depth - 1);
-                        a.por(lhs, rhs);
-                    }
-                    81 => {
-                        // v128.xor
-                        xmm_depth = xmm_depth.saturating_sub(1);
-                        let rhs = xmm_reg(xmm_depth);
-                        let lhs = xmm_reg(xmm_depth - 1);
-                        a.pxor(lhs, rhs);
+                    op if simd::is_supported_v128_to_i32(op) => {
+                        a.mov_rr64(Gpr::Rsi, Gpr::Rsp);
+                        a.mov_ri32(Gpr::Rdi, op as i32);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(simd::simd_v128_to_i32 as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.add_ri64(Gpr::Rsp, 16);
+                        a.push(Gpr::Rax);
+                        stack_height = stack_height.saturating_sub(1);
+                        last_was_v128 = false;
                     }
                     other => return Err(format!("unsupported simd128 opcode 0xFD {}", other)),
                 }
