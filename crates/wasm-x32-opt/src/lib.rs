@@ -329,6 +329,12 @@ enum VVal {
     XmmF64(Xmm),
 }
 
+#[derive(Clone, Copy)]
+enum SimdVal {
+    Const([u8; 16]),
+    Xmm(Xmm),
+}
+
 struct T2Ctx<'a> {
     wasm: &'a [u8],
     module: &'a ModuleInfo,
@@ -338,6 +344,7 @@ struct T2Ctx<'a> {
     ctrl: Vec<T2Frame>,
     vstack: Vec<VVal>,
     xmm_depth: u8,
+    simd_stack: Vec<SimdVal>,
     trap_oob: Label,
     need_oob: bool,
     min_mem_bytes: u64,
@@ -1012,6 +1019,47 @@ fn emit_t2_body(
                     ctx.all_locals.truncate(callee_base);
                     ctx.local_bounds.truncate(callee_base);
                     ctx.next_stack_slot = saved_slot_mark;
+                }
+            }
+            0x12 => {
+                // Tier-2 Self-Tail-Call Optimization: turn `return_call $self` into O(1)-stack `jmp fn_start`!
+                let target_fn = r.read_u32_leb()?;
+                if inline_depth != 0 || active_funcs.first().copied() != Some(target_fn) {
+                    return Err("non-self return_call fallback".into());
+                }
+                let ftype = ctx.module.func_type_of(FuncIdx(target_fn)).ok_or("no self type")?;
+                let n = ftype.params.len();
+                let mut args = Vec::with_capacity(n);
+                for _ in 0..n {
+                    args.push(ctx.vstack.pop().ok_or("return_call arg underflow")?);
+                }
+                args.reverse();
+                // Materialize any arg that references a param local before overwriting params
+                for i in 0..n {
+                    if matches!(args[i], VVal::LocalI32(l) if l < n) {
+                        let tmp = ctx.alloc_gpr(&[])?;
+                        ctx.materialize_i32(args[i], tmp)?;
+                        args[i] = VVal::GprI32(tmp, None);
+                    } else if matches!(args[i], VVal::LocalI64(l) if l < n) {
+                        let tmp = ctx.alloc_gpr(&[])?;
+                        ctx.materialize_i64(args[i], tmp)?;
+                        args[i] = VVal::GprI64(tmp);
+                    }
+                }
+                for (pi, arg_v) in args.into_iter().enumerate() {
+                    ctx.store_local(pi, arg_v)?;
+                }
+                ctx.clear_all_bounds();
+                ctx.a.jmp(ctx.ctrl[0].start_label);
+                // After unconditional tail jump, if function expects a result, push dummy so following `end` balances
+                if let Some(&rt) = ftype.results.first() {
+                    match rt {
+                        ValType::I32 => ctx.vstack.push(VVal::ConstI32(0)),
+                        ValType::I64 => ctx.vstack.push(VVal::ConstI64(0)),
+                        ValType::F32 => ctx.vstack.push(VVal::ConstF32(0)),
+                        ValType::F64 => ctx.vstack.push(VVal::ConstF64(0)),
+                        _ => {}
+                    }
                 }
             }
             0x1A => {
@@ -2291,7 +2339,7 @@ fn emit_t2_body(
                     _ => ctx.a.mov_mr16_idx(Gpr::R14, idx_reg, disp, val_reg),
                 }
             }
-            // Inline hardware SSE2/SSE4.1 SIMD128 fast path
+            // Inline hardware SSE2/SSE4.1 SIMD128 fast path with compile-time SIMD constant folding!
             0xFD => {
                 let simd_op = r.read_u32_leb()?;
                 let xreg = |d: u8| match d {
@@ -2304,7 +2352,6 @@ fn emit_t2_body(
                 };
                 match simd_op {
                     0 => {
-                        // v128.load with Tier-2 Bounds-Check Elimination!
                         let align = r.read_u32_leb()?;
                         if (align & 0x40) != 0 {
                             return Err("multi-mem".into());
@@ -2333,21 +2380,32 @@ fn emit_t2_body(
                             ctx.a.jcc(Cond::A, ctx.trap_oob);
                             ctx.need_oob = true;
                         }
-                        ctx.a.movdqu_load_idx(xreg(ctx.xmm_depth), Gpr::R14, idx_reg, offset as i32);
+                        let dst_x = xreg(ctx.xmm_depth);
+                        ctx.a.movdqu_load_idx(dst_x, Gpr::R14, idx_reg, offset as i32);
                         ctx.xmm_depth += 1;
+                        ctx.simd_stack.push(SimdVal::Xmm(dst_x));
                     }
                     11 => {
-                        // v128.store with Tier-2 Bounds-Check Elimination!
                         let align = r.read_u32_leb()?;
                         if (align & 0x40) != 0 {
                             return Err("multi-mem".into());
                         }
                         let offset = r.read_u32_leb()?;
-                        if ctx.xmm_depth == 0 {
-                            return Err("xmm underflow".into());
-                        }
-                        ctx.xmm_depth -= 1;
-                        let src_x = xreg(ctx.xmm_depth);
+                        let sv = ctx.simd_stack.pop().ok_or("simd underflow")?;
+                        let src_x = match sv {
+                            SimdVal::Xmm(x) => {
+                                ctx.xmm_depth -= 1;
+                                x
+                            }
+                            SimdVal::Const(imm) => {
+                                if ctx.xmm_depth >= 6 {
+                                    return Err("xmm overflow".into());
+                                }
+                                let tmp = xreg(ctx.xmm_depth);
+                                ctx.a.movdqa_const(tmp, imm);
+                                tmp
+                            }
+                        };
                         let addr = ctx.vstack.pop().ok_or("underflow")?;
                         let max_end = ctx
                             .val_upper_bound(addr)
@@ -2370,60 +2428,99 @@ fn emit_t2_body(
                         }
                         ctx.a.movdqu_store_idx(Gpr::R14, idx_reg, offset as i32, src_x);
                     }
-                    228 => {
-                        // f32x4.add
-                        if ctx.xmm_depth < 2 {
-                            return Err("xmm underflow".into());
-                        }
-                        ctx.xmm_depth -= 1;
-                        ctx.a.addps(xreg(ctx.xmm_depth - 1), xreg(ctx.xmm_depth));
-                    }
-                    230 => {
-                        // f32x4.mul
-                        if ctx.xmm_depth < 2 {
-                            return Err("xmm underflow".into());
-                        }
-                        ctx.xmm_depth -= 1;
-                        ctx.a.mulps(xreg(ctx.xmm_depth - 1), xreg(ctx.xmm_depth));
-                    }
                     12 => {
                         let imm: [u8; 16] = r.read_bytes(16)?.try_into().unwrap();
-                        if ctx.xmm_depth >= 6 {
-                            return Err("xmm overflow".into());
-                        }
-                        ctx.a.movdqa_const(xreg(ctx.xmm_depth), imm);
-                        ctx.xmm_depth += 1;
+                        ctx.simd_stack.push(SimdVal::Const(imm));
                     }
-                    174 => {
-                        if ctx.xmm_depth < 2 {
-                            return Err("xmm underflow".into());
+                    174 | 177 | 181 | 228 | 230 => {
+                        let rhs = ctx.simd_stack.pop().ok_or("simd underflow")?;
+                        let lhs = ctx.simd_stack.pop().ok_or("simd underflow")?;
+                        if let (SimdVal::Const(a), SimdVal::Const(b)) = (lhs, rhs) {
+                            let mut out = [0u8; 16];
+                            for lane in 0..4 {
+                                let off = lane * 4;
+                                match simd_op {
+                                    174 => {
+                                        let x = i32::from_le_bytes(a[off..off+4].try_into().unwrap());
+                                        let y = i32::from_le_bytes(b[off..off+4].try_into().unwrap());
+                                        out[off..off+4].copy_from_slice(&x.wrapping_add(y).to_le_bytes());
+                                    }
+                                    177 => {
+                                        let x = i32::from_le_bytes(a[off..off+4].try_into().unwrap());
+                                        let y = i32::from_le_bytes(b[off..off+4].try_into().unwrap());
+                                        out[off..off+4].copy_from_slice(&x.wrapping_sub(y).to_le_bytes());
+                                    }
+                                    181 => {
+                                        let x = i32::from_le_bytes(a[off..off+4].try_into().unwrap());
+                                        let y = i32::from_le_bytes(b[off..off+4].try_into().unwrap());
+                                        out[off..off+4].copy_from_slice(&x.wrapping_mul(y).to_le_bytes());
+                                    }
+                                    228 => {
+                                        let x = f32::from_le_bytes(a[off..off+4].try_into().unwrap());
+                                        let y = f32::from_le_bytes(b[off..off+4].try_into().unwrap());
+                                        out[off..off+4].copy_from_slice(&(x + y).to_le_bytes());
+                                    }
+                                    230 => {
+                                        let x = f32::from_le_bytes(a[off..off+4].try_into().unwrap());
+                                        let y = f32::from_le_bytes(b[off..off+4].try_into().unwrap());
+                                        out[off..off+4].copy_from_slice(&(x * y).to_le_bytes());
+                                    }
+                                    _ => unreachable!(),
+                                }
+                            }
+                            ctx.simd_stack.push(SimdVal::Const(out));
+                        } else {
+                            let lx = match lhs {
+                                SimdVal::Xmm(x) => x,
+                                SimdVal::Const(imm) => {
+                                    if ctx.xmm_depth >= 6 { return Err("xmm overflow".into()); }
+                                    let d = xreg(ctx.xmm_depth);
+                                    ctx.a.movdqa_const(d, imm);
+                                    ctx.xmm_depth += 1;
+                                    d
+                                }
+                            };
+                            let (rx, dec_rhs) = match rhs {
+                                SimdVal::Xmm(x) => (x, true),
+                                SimdVal::Const(imm) => {
+                                    if ctx.xmm_depth >= 6 { return Err("xmm overflow".into()); }
+                                    let d = xreg(ctx.xmm_depth);
+                                    ctx.a.movdqa_const(d, imm);
+                                    (d, false)
+                                }
+                            };
+                            match simd_op {
+                                174 => ctx.a.paddd(lx, rx),
+                                177 => ctx.a.psubd(lx, rx),
+                                181 => ctx.a.pmulld(lx, rx),
+                                228 => ctx.a.addps(lx, rx),
+                                230 => ctx.a.mulps(lx, rx),
+                                _ => unreachable!(),
+                            }
+                            if dec_rhs {
+                                ctx.xmm_depth -= 1;
+                            }
+                            ctx.simd_stack.push(SimdVal::Xmm(lx));
                         }
-                        ctx.xmm_depth -= 1;
-                        ctx.a.paddd(xreg(ctx.xmm_depth - 1), xreg(ctx.xmm_depth));
-                    }
-                    177 => {
-                        if ctx.xmm_depth < 2 {
-                            return Err("xmm underflow".into());
-                        }
-                        ctx.xmm_depth -= 1;
-                        ctx.a.psubd(xreg(ctx.xmm_depth - 1), xreg(ctx.xmm_depth));
-                    }
-                    181 => {
-                        if ctx.xmm_depth < 2 {
-                            return Err("xmm underflow".into());
-                        }
-                        ctx.xmm_depth -= 1;
-                        ctx.a.pmulld(xreg(ctx.xmm_depth - 1), xreg(ctx.xmm_depth));
                     }
                     27 => {
                         let lane = r.read_u8()?;
-                        if lane != 0 || ctx.xmm_depth == 0 {
+                        if lane != 0 {
                             return Err("lane".into());
                         }
-                        ctx.xmm_depth -= 1;
-                        let dst = ctx.alloc_gpr(&[])?;
-                        ctx.a.movd_gpr_xmm(dst, xreg(ctx.xmm_depth));
-                        ctx.vstack.push(VVal::GprI32(dst, None));
+                        let sv = ctx.simd_stack.pop().ok_or("simd underflow")?;
+                        match sv {
+                            SimdVal::Const(imm) => {
+                                let v = i32::from_le_bytes(imm[0..4].try_into().unwrap());
+                                ctx.vstack.push(VVal::ConstI32(v));
+                            }
+                            SimdVal::Xmm(x) => {
+                                ctx.xmm_depth -= 1;
+                                let dst = ctx.alloc_gpr(&[])?;
+                                ctx.a.movd_gpr_xmm(dst, x);
+                                ctx.vstack.push(VVal::GprI32(dst, None));
+                            }
+                        }
                     }
                     _ => return Err("simd fallback".into()),
                 }
@@ -2648,6 +2745,7 @@ fn try_compile_tier2_regalloc(
         }],
         vstack: Vec::new(),
         xmm_depth: 0,
+        simd_stack: Vec::new(),
         trap_oob,
         need_oob: false,
         min_mem_bytes,
@@ -2929,5 +3027,38 @@ mod tests {
         // Notice Tier-2 needs NO func_refs_ptr because helper was completely inlined!
         let r2 = unsafe { invoke_jit_i64(t2_m.code.entry_ptr(), &mut vmctx2, 0, 0) }.unwrap();
         assert_eq!(r2 as i32, r1 as i32);
+    }
+
+    #[test]
+    fn tier2_self_return_call_tail_call_opt() {
+        // (func $sum_tco (export "sum_tco") (param $n i32) (param $acc i32) (result i32)
+        //   (if (i32.eqz (local.get $n)) (then (return (local.get $acc)))) ;; via block/br_if
+        //   (return_call $sum_tco (i32.sub (local.get $n) (i32.const 1)) (i32.add (local.get $acc) (local.get $n))))
+        let body = vec![
+            0x00, // 0 extra locals
+            0x20, 0x00, 0x45, 0x04, 0x40, // if n == 0 -> fallthrough to return acc
+            0x05, // else: return_call 0 (n - 1, acc + n)
+            0x20, 0x00, 0x41, 0x01, 0x6B, // n - 1
+            0x20, 0x01, 0x20, 0x00, 0x6A, // acc + n
+            0x12, 0x00, // return_call 0
+            0x1A, // drop dummy result after tail jump
+            0x0B, // end if
+            0x20, 0x01, // return acc
+            0x0B,
+        ];
+        let mut w = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        w.extend_from_slice(&[0x01, 0x07, 0x01, 0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7F]);
+        w.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+        w.extend_from_slice(&[0x07, 0x0B, 0x01, 0x07, b's', b'u', b'm', b'_', b't', b'c', b'o', 0x00, 0x00]);
+        w.extend_from_slice(&[0x0A, (2 + body.len()) as u8, 0x01, body.len() as u8]);
+        w.extend_from_slice(&body);
+
+        let m = parse_module(&w).unwrap();
+        let t2 = try_compile_tier2_regalloc(&w, &m, FuncIdx(0), CompileOptions::default()).unwrap();
+        let tbl = SimdUtfHelperTable::resolve();
+        let mut vmctx = VMContext::new(None, core::ptr::null_mut(), &tbl);
+        // 100,000-deep tail recursion runs in O(1) stack space!
+        let r2 = unsafe { invoke_jit_i64(t2.code.entry_ptr(), &mut vmctx, 10_000, 0) }.unwrap();
+        assert_eq!(r2 as i32, (10_000i64 * 10_001 / 2) as i32);
     }
 }

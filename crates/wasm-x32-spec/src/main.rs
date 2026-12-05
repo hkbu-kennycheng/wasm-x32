@@ -148,8 +148,10 @@ impl SpecInstance {
                 func_type_hashes[fi] = ft.canonical_hash();
             }
         }
+        let table_max = module.tables.iter().map(|t| t.max).collect();
         let mut rt_tables = Box::new(RuntimeTables {
             tables: tables_vec,
+            table_max,
             elem_segments: elem_segs_rt,
             func_type_hashes,
             func_refs: if func_refs.is_empty() { core::ptr::null() } else { func_refs.as_ptr() },
@@ -231,7 +233,9 @@ impl SpecInstance {
         let Some(ftype) = self.module.func_type_of(func_idx).cloned() else {
             return InvokeOutcome::Skipped;
         };
-        if ftype.results.len() > 1 {
+        if ftype.results.len() > 2
+            || (ftype.results.len() == 2 && ftype.results.iter().any(|v| *v == ValType::V128))
+        {
             return InvokeOutcome::Skipped;
         }
         let mut raw_args = Vec::with_capacity(args.len());
@@ -266,6 +270,15 @@ impl SpecInstance {
                 Ok(bytes) => InvokeOutcome::OkV128(bytes),
                 Err(trap) => InvokeOutcome::Trap(format!("{:?}", trap)),
             }
+        } else if ftype.results.len() == 2 {
+            match unsafe { invoke_jit_args_v128(entry_ptr, &mut self.vmctx, &raw_args) } {
+                Ok(bytes) => {
+                    let v0 = i64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                    let v1 = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                    InvokeOutcome::OkMulti([v0, v1])
+                }
+                Err(trap) => InvokeOutcome::Trap(format!("{:?}", trap)),
+            }
         } else {
             match unsafe { invoke_jit_args(entry_ptr, &mut self.vmctx, &raw_args) } {
                 Ok(val) => InvokeOutcome::Ok(val, result_ty),
@@ -277,6 +290,7 @@ impl SpecInstance {
 
 enum InvokeOutcome {
     Ok(i64, Option<ValType>),
+    OkMulti([i64; 2]),
     OkV128([u8; 16]),
     Trap(String),
     Skipped,
@@ -503,7 +517,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                     stats.skipped += 1;
                     continue;
                 };
-                if results.len() > 1 {
+                if results.len() > 2 {
                     stats.skipped += 1;
                     continue;
                 }
@@ -528,6 +542,28 @@ fn run_wast_file(path: &Path) -> FileStats {
                                 invoke.name,
                                 t
                             ));
+                        }
+                    }
+                    InvokeOutcome::OkMulti([v0, v1]) => {
+                        if results.len() != 2 {
+                            stats.skipped += 1;
+                        } else {
+                            match (check_result(v0, &results[0]), check_result(v1, &results[1])) {
+                                (Some(Ok(())), Some(Ok(()))) => stats.passed += 1,
+                                (None, _) | (_, None) => stats.skipped += 1,
+                                (Some(Err(e)), _) | (_, Some(Err(e))) => {
+                                    let (line, _) = span.linecol_in(&src);
+                                    stats.failed += 1;
+                                    if stats.failures.len() < 10 {
+                                        stats.failures.push(format!(
+                                            "line {}: invoke "{}": {}",
+                                            line + 1,
+                                            invoke.name,
+                                            e
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     }
                     InvokeOutcome::OkV128(bytes) => {

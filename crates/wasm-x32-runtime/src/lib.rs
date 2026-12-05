@@ -1201,10 +1201,103 @@ pub extern "C" fn wasm_x32_data_drop(vmctx: *mut VMContext, seg_idx: u32) {
 
 pub struct RuntimeTables {
     pub tables: Vec<Vec<u32>>,
+    pub table_max: Vec<Option<u32>>,
     pub elem_segments: Vec<Vec<u32>>,
     pub func_type_hashes: Vec<u64>,
     pub func_refs: *const usize,
     pub num_funcs: usize,
+}
+
+pub extern "C" fn wasm_x32_table_get(
+    vmctx: *mut VMContext,
+    table_idx: u32,
+    idx: u32,
+    out_val: *mut i64,
+) -> u32 {
+    if vmctx.is_null() || out_val.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return 0; }
+    let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
+    let Some(tbl) = rt.tables.get(table_idx as usize) else { return 0; };
+    let Some(&v) = tbl.get(idx as usize) else { return 0; };
+    unsafe { *out_val = if v == u32::MAX { -1i64 } else { v as i64 }; }
+    1
+}
+
+pub extern "C" fn wasm_x32_table_set(
+    vmctx: *mut VMContext,
+    table_idx: u32,
+    idx: u32,
+    val: i64,
+) -> u32 {
+    if vmctx.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return 0; }
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let Some(tbl) = rt.tables.get_mut(table_idx as usize) else { return 0; };
+    let Some(slot) = tbl.get_mut(idx as usize) else { return 0; };
+    *slot = if val == -1i64 { u32::MAX } else { val as u32 };
+    1
+}
+
+pub extern "C" fn wasm_x32_table_size(vmctx: *mut VMContext, table_idx: u32) -> u32 {
+    if vmctx.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return 0; }
+    let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
+    rt.tables.get(table_idx as usize).map(|t| t.len() as u32).unwrap_or(0)
+}
+
+pub extern "C" fn wasm_x32_table_grow(
+    vmctx: *mut VMContext,
+    table_idx: u32,
+    init_val: i64,
+    delta: u32,
+) -> i32 {
+    if vmctx.is_null() { return -1; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return -1; }
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let max_opt = rt.table_max.get(table_idx as usize).copied().flatten();
+    let Some(tbl) = rt.tables.get_mut(table_idx as usize) else { return -1; };
+    let old_len = tbl.len() as u64;
+    let new_len = match old_len.checked_add(delta as u64) {
+        Some(n) => n,
+        None => return -1,
+    };
+    if let Some(mx) = max_opt {
+        if new_len > mx as u64 {
+            return -1;
+        }
+    }
+    if new_len > 1_000_000 {
+        return -1;
+    }
+    let fill_v = if init_val == -1i64 { u32::MAX } else { init_val as u32 };
+    tbl.resize(new_len as usize, fill_v);
+    old_len as i32
+}
+
+pub extern "C" fn wasm_x32_table_fill(
+    vmctx: *mut VMContext,
+    table_idx: u32,
+    dst: u32,
+    val: i64,
+    len: u32,
+) -> u32 {
+    if vmctx.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return 0; }
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let Some(tbl) = rt.tables.get_mut(table_idx as usize) else { return 0; };
+    if (dst as u64) + (len as u64) > (tbl.len() as u64) {
+        return 0;
+    }
+    let fill_v = if val == -1i64 { u32::MAX } else { val as u32 };
+    let d = dst as usize;
+    let n = len as usize;
+    tbl[d..d + n].fill(fill_v);
+    1
 }
 
 pub extern "C" fn wasm_x32_table_init(

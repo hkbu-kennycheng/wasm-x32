@@ -21,7 +21,7 @@
 
 use wasm_x32_asm::{Assembler, Cond, Gpr, Label, TrapCode, Xmm};
 use wasm_x32_frontend::{FuncIdx, ImportKind, ModuleInfo, ValType};
-use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_elem_drop, wasm_x32_resolve_call_indirect, wasm_x32_table_copy, wasm_x32_table_init, ExecutableCode, VMContext};
+use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_elem_drop, wasm_x32_resolve_call_indirect, wasm_x32_table_copy, wasm_x32_table_fill, wasm_x32_table_get, wasm_x32_table_grow, wasm_x32_table_init, wasm_x32_table_set, wasm_x32_table_size, ExecutableCode, VMContext};
 use wasm_x32_simdutf::x32_simdutf_validate_utf8;
 
 mod simd;
@@ -563,8 +563,10 @@ pub fn compile_function(
     let fn_end = a.create_label();
     let fn_start = a.create_label();
     a.bind_label(fn_start);
-    if ftype.results.len() > 1 {
-        return Err("multi-value function results not supported".into());
+    if ftype.results.len() > 2
+        || (ftype.results.len() == 2 && ftype.results.iter().any(|v| *v == ValType::V128))
+    {
+        return Err("multi-value function results >2 not supported".into());
     }
     let mut ctrl: Vec<ControlFrame> = vec![ControlFrame {
         kind: BlockKind::Function,
@@ -752,7 +754,7 @@ pub fn compile_function(
                         }
                     }
                 }
-                0x0C | 0x0D | 0x10 | 0x20..=0x24 | 0x3F | 0x40 => { let _ = r.read_u32_leb()?; }
+                0x0C | 0x0D | 0x10 | 0x12 | 0x20..=0x26 | 0x3F | 0x40 => { let _ = r.read_u32_leb()?; }
                 0x11 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
                 0x0E => {
                     let count = r.read_u32_leb()?;
@@ -802,7 +804,7 @@ pub fn compile_function(
                     match sub {
                         0..=7 => {}
                         8 | 10 | 12 | 14 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
-                        9 | 11 | 13 => { let _ = r.read_u32_leb()?; }
+                        9 | 11 | 13 | 15 | 16 | 17 => { let _ = r.read_u32_leb()?; }
                         _ => return Err(format!("unsupported 0xFC sub-opcode {}", sub)),
                     }
                 }
@@ -990,7 +992,7 @@ pub fn compile_function(
                     let callee_ty = module
                         .func_type_of(FuncIdx(target_fn))
                         .ok_or_else(|| format!("missing callee type for func {}", target_fn))?;
-                    if callee_ty.results.len() > 1
+                    if callee_ty.results.len() > 2
                         || callee_ty.params.iter().any(|v| matches!(v, ValType::V128))
                         || callee_ty.results.iter().any(|v| matches!(v, ValType::V128))
                     {
@@ -1025,13 +1027,67 @@ pub fn compile_function(
                     if n > 2 {
                         a.add_ri64(Gpr::Rsp, ((2 * n - 2) * 8) as i32);
                     }
-                    if !callee_ty.results.is_empty() {
+                    if callee_ty.results.len() == 1 {
                         a.push(Gpr::Rax);
+                    } else if callee_ty.results.len() == 2 {
+                        a.push(Gpr::Rax);
+                        a.push(Gpr::Rdx);
                     }
                     stack_height = stack_height.saturating_sub(n) + callee_ty.results.len();
                 } else {
                     return Err(format!("unsupported direct call target {}", target_fn));
                 }
+            }
+            0x12 => {
+                // return_call func_idx (tail-call proposal)
+                let target_fn = r.read_u32_leb()?;
+                let callee_ty = module
+                    .func_type_of(FuncIdx(target_fn))
+                    .ok_or_else(|| format!("missing callee type for return_call {}", target_fn))?;
+                if callee_ty.results.len() > 2
+                    || callee_ty.params.iter().any(|v| matches!(v, ValType::V128))
+                    || callee_ty.results.iter().any(|v| matches!(v, ValType::V128))
+                {
+                    return Err(format!("unsupported return_call signature for func {}", target_fn));
+                }
+                callees.push(target_fn);
+                let n = callee_ty.params.len();
+                if n == 1 {
+                    a.pop(Gpr::Rdi);
+                } else if n == 2 {
+                    a.pop(Gpr::Rsi);
+                    a.pop(Gpr::Rdi);
+                } else if n > 2 {
+                    a.mov_rm64(Gpr::Rdi, Gpr::Rsp, ((n - 1) * 8) as i32);
+                    a.mov_rm64(Gpr::Rsi, Gpr::Rsp, ((n - 2) * 8) as i32);
+                    for j in 0..(n - 2) {
+                        a.mov_rm64(Gpr::Rax, Gpr::Rsp, (2 * j * 8) as i32);
+                        a.push(Gpr::Rax);
+                    }
+                }
+                #[cfg(target_pointer_width = "32")]
+                {
+                    a.mov_rm32(Gpr::R11, Gpr::R12, VMContext::OFF_FUNC_REFS_PTR);
+                    a.mov_rm32(Gpr::R11, Gpr::R11, (target_fn as i32) * 4);
+                }
+                #[cfg(target_pointer_width = "64")]
+                {
+                    a.mov_rm64(Gpr::R11, Gpr::R12, VMContext::OFF_FUNC_REFS_PTR);
+                    a.mov_rm64(Gpr::R11, Gpr::R11, (target_fn as i32) * 8);
+                }
+                a.call_reg(Gpr::R11);
+                if n > 2 {
+                    a.add_ri64(Gpr::Rsp, ((2 * n - 2) * 8) as i32);
+                }
+                if callee_ty.results.len() == 1 {
+                    a.push(Gpr::Rax);
+                } else if callee_ty.results.len() == 2 {
+                    a.push(Gpr::Rax);
+                    a.push(Gpr::Rdx);
+                }
+                let fn_frame = ctrl[0];
+                emit_unwind_and_jmp(&mut a, &fn_frame);
+                unreachable_code = true;
             }
             0x0E => {
                 // br_table vec(labelidx) default_labelidx
@@ -1064,9 +1120,9 @@ pub fn compile_function(
                     .types
                     .get(type_idx as usize)
                     .ok_or_else(|| format!("invalid call_indirect type {}", type_idx))?;
-                if callee_ty.results.len() > 1
-                    || callee_ty.params.iter().any(|v| !matches!(v, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64))
-                    || callee_ty.results.iter().any(|v| !matches!(v, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64))
+                if callee_ty.results.len() > 2
+                    || callee_ty.params.iter().any(|v| matches!(v, ValType::V128))
+                    || callee_ty.results.iter().any(|v| matches!(v, ValType::V128))
                 {
                     return Err(format!("unsupported call_indirect signature type {}", type_idx));
                 }
@@ -1103,8 +1159,11 @@ pub fn compile_function(
                 if n > 2 {
                     a.add_ri64(Gpr::Rsp, ((2 * n - 2) * 8) as i32);
                 }
-                if !callee_ty.results.is_empty() {
+                if callee_ty.results.len() == 1 {
                     a.push(Gpr::Rax);
+                } else if callee_ty.results.len() == 2 {
+                    a.push(Gpr::Rax);
+                    a.push(Gpr::Rdx);
                 }
                 stack_height = stack_height.saturating_sub(n + 1) + callee_ty.results.len();
             }
@@ -1230,6 +1289,40 @@ pub fn compile_function(
                 #[cfg(target_pointer_width = "64")]
                 a.mov_rm64(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
                 a.mov_mr64(Gpr::R11, (idx * 8) as i32, Gpr::Rax);
+            }
+            0x25 => {
+                // table.get table_idx
+                let table_idx = r.read_u32_leb()?;
+                a.pop(Gpr::Rdx); // idx
+                a.sub_ri64(Gpr::Rsp, 8); // out_val slot on stack
+                a.mov_rr64(Gpr::Rcx, Gpr::Rsp);
+                a.mov_ri32(Gpr::Rsi, table_idx as i32);
+                a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                a.call_external(wasm_x32_table_get as *const () as usize);
+                a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                a.test_rr32(Gpr::Rax, Gpr::Rax);
+                a.jcc(Cond::E, trap_oob);
+                need_oob_stub = true;
+                last_was_v128 = false;
+            }
+            0x26 => {
+                // table.set table_idx
+                let table_idx = r.read_u32_leb()?;
+                a.pop(Gpr::Rcx); // val
+                a.pop(Gpr::Rdx); // idx
+                stack_height = stack_height.saturating_sub(2);
+                a.mov_ri32(Gpr::Rsi, table_idx as i32);
+                a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                a.call_external(wasm_x32_table_set as *const () as usize);
+                a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                a.test_rr32(Gpr::Rax, Gpr::Rax);
+                a.jcc(Cond::E, trap_oob);
+                need_oob_stub = true;
+                last_was_v128 = false;
             }
             0x28 | 0x2A => {
                 // i32.load / f32.load
@@ -2125,6 +2218,49 @@ pub fn compile_function(
                         a.jcc(Cond::E, trap_oob);
                         need_oob_stub = true;
                     }
+                    15 => {
+                        // table.grow table_idx: (val, delta) -> i32
+                        let table_idx = r.read_u32_leb()?;
+                        a.pop(Gpr::Rcx); // delta
+                        a.pop(Gpr::Rdx); // init_val
+                        stack_height = stack_height.saturating_sub(1);
+                        a.mov_ri32(Gpr::Rsi, table_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_table_grow as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.push(Gpr::Rax);
+                    }
+                    16 => {
+                        // table.size table_idx: () -> i32
+                        let table_idx = r.read_u32_leb()?;
+                        a.mov_ri32(Gpr::Rsi, table_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_table_size as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.push(Gpr::Rax);
+                        stack_height += 1;
+                    }
+                    17 => {
+                        // table.fill table_idx: (dst, val, len) -> ()
+                        let table_idx = r.read_u32_leb()?;
+                        a.pop(Gpr::R8);  // len
+                        a.pop(Gpr::Rcx); // val
+                        a.pop(Gpr::Rdx); // dst
+                        stack_height = stack_height.saturating_sub(3);
+                        a.mov_ri32(Gpr::Rsi, table_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_table_fill as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_oob);
+                        need_oob_stub = true;
+                    }
                     other => return Err(format!("unsupported 0xFC sub-opcode {}", other)),
                 }
             }
@@ -2422,7 +2558,10 @@ pub fn compile_function(
     if ftype.results.first() == Some(&ValType::V128) {
         a.pop(Gpr::Rax);
         a.pop(Gpr::Rdx);
-    } else if !ftype.results.is_empty() {
+    } else if ftype.results.len() == 2 {
+        a.pop(Gpr::Rdx);
+        a.pop(Gpr::Rax);
+    } else if ftype.results.len() == 1 {
         a.pop(Gpr::Rax);
     } else {
         a.xor_rr32(Gpr::Rax, Gpr::Rax);
