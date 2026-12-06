@@ -460,8 +460,8 @@ pub fn compile_function(
             0x7D => ValType::F32,
             0x7C => ValType::F64,
             0x7B => ValType::V128,
-            0x70 => ValType::FuncRef,
-            0x6F => ValType::ExternRef,
+            0x70 | 0x72 => ValType::FuncRef,
+            0x6F | 0x6E | 0x6D | 0x6C | 0x6B | 0x6A | 0x71 | 0x73 => ValType::ExternRef,
             0x63 | 0x64 => {
                 let _ = r.read_i64_leb()?;
                 ValType::FuncRef
@@ -588,7 +588,7 @@ pub fn compile_function(
         let bt = r.read_i64_leb()?;
         if bt == -64 {
             Ok((0, 0))
-        } else if matches!(bt, -1 | -2 | -3 | -4 | -16 | -17) {
+        } else if matches!(bt, -1 | -2 | -3 | -4 | -13..=-22) {
             Ok((0, 1))
         } else if bt == -5 {
             Ok((0, 2))
@@ -810,7 +810,8 @@ pub fn compile_function(
                     for _ in 0..n { let _ = r.read_u8()?; }
                 }
                 0xD0 => { let _ = r.read_i64_leb()?; }
-                0xD1 | 0xD4 => {}
+                0xD1 | 0xD3 | 0xD4 => {}
+                0xD5 | 0xD6 => { let _ = r.read_u32_leb()?; }
                 0xD2 => { let _ = r.read_u32_leb()?; }
                 0x28..=0x3E => {
                     let _ = read_memarg(&mut r)?;
@@ -820,6 +821,13 @@ pub fn compile_function(
                 0x43 => { let _ = r.read_bytes(4)?; }
                 0x44 => { let _ = r.read_bytes(8)?; }
                 0x00 | 0x01 | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 => {}
+                0xFB => {
+                    let sub = r.read_u32_leb()?;
+                    match sub {
+                        26..=30 => {}
+                        _ => return Err(format!("unsupported 0xFB GC sub-opcode {}", sub)),
+                    }
+                }
                 0xFC => {
                     let sub = r.read_u32_leb()?;
                     match sub {
@@ -2492,12 +2500,89 @@ pub fn compile_function(
                 stack_height += 1;
                 last_was_v128 = false;
             }
+            0xD3 => {
+                // ref.eq: (ref, ref) -> i32
+                a.pop(Gpr::Rcx);
+                a.pop(Gpr::Rax);
+                stack_height = stack_height.saturating_sub(1);
+                a.cmp_rr64(Gpr::Rax, Gpr::Rcx);
+                a.setcc(Cond::E, Gpr::Rax);
+                a.movzx_r32_r8(Gpr::Rax, Gpr::Rax);
+                a.push(Gpr::Rax);
+                last_was_v128 = false;
+            }
             0xD4 => {
                 // ref.as_non_null
                 a.mov_rm64(Gpr::Rax, Gpr::Rsp, 0);
                 a.cmp_ri32(Gpr::Rax, -1);
                 a.jcc(Cond::E, trap_indirect);
                 need_indirect_stub = true;
+            }
+            0xD5 => {
+                // br_on_null labelidx: if top == -1, pop null and branch; else keep ref
+                let depth = r.read_u32_leb()? as usize;
+                let skip = a.create_label();
+                a.mov_rm64(Gpr::Rax, Gpr::Rsp, 0);
+                a.cmp_ri32(Gpr::Rax, -1);
+                a.jcc(Cond::Ne, skip);
+                a.pop(Gpr::Rax); // pop null
+                let idx = ctrl.len().saturating_sub(1 + depth);
+                let tf = ctrl[idx];
+                emit_unwind_and_jmp(&mut a, &tf);
+                a.bind_label(skip);
+            }
+            0xD6 => {
+                // br_on_non_null labelidx: if top != -1, branch keeping ref; else pop null and fall through
+                let depth = r.read_u32_leb()? as usize;
+                let fall = a.create_label();
+                a.mov_rm64(Gpr::Rax, Gpr::Rsp, 0);
+                a.cmp_ri32(Gpr::Rax, -1);
+                a.jcc(Cond::E, fall);
+                let idx = ctrl.len().saturating_sub(1 + depth);
+                let tf = ctrl[idx];
+                emit_unwind_and_jmp(&mut a, &tf);
+                a.bind_label(fall);
+                a.pop(Gpr::Rax); // pop null
+                stack_height = stack_height.saturating_sub(1);
+            }
+            0xFB => {
+                let sub = r.read_u32_leb()?;
+                match sub {
+                    26 | 27 => {
+                        // any.convert_extern (26) / extern.convert_any (27): identity on 64-bit tagged refs
+                    }
+                    28 => {
+                        // ref.i31: i32 -> 0x4000_0000_0000_0000 | (val & 0x7fff_ffff)
+                        a.pop(Gpr::Rax);
+                        a.emit_u8(0x25); a.emit_i32(0x7FFF_FFFFu32 as i32); // and eax, 0x7fffffff
+                        a.mov_ri64(Gpr::Rcx, 0x4000_0000_0000_0000u64);
+                        a.or_rr64(Gpr::Rax, Gpr::Rcx);
+                        a.push(Gpr::Rax);
+                        last_was_v128 = false;
+                    }
+                    29 => {
+                        // i31.get_s: trap if null (-1), else sign-extend 31 bits
+                        a.pop(Gpr::Rax);
+                        a.cmp_ri32(Gpr::Rax, -1);
+                        a.jcc(Cond::E, trap_indirect);
+                        need_indirect_stub = true;
+                        a.emit_u8(0xC1); a.emit_u8(0xE0); a.emit_u8(0x01); // shl eax, 1
+                        a.emit_u8(0xC1); a.emit_u8(0xF8); a.emit_u8(0x01); // sar eax, 1
+                        a.push(Gpr::Rax);
+                        last_was_v128 = false;
+                    }
+                    30 => {
+                        // i31.get_u: trap if null (-1), else zero-extend 31 bits
+                        a.pop(Gpr::Rax);
+                        a.cmp_ri32(Gpr::Rax, -1);
+                        a.jcc(Cond::E, trap_indirect);
+                        need_indirect_stub = true;
+                        a.emit_u8(0x25); a.emit_i32(0x7FFF_FFFFu32 as i32); // and eax, 0x7fffffff
+                        a.push(Gpr::Rax);
+                        last_was_v128 = false;
+                    }
+                    other => return Err(format!("unsupported 0xFB GC sub-opcode {}", other)),
+                }
             }
             0xFD => {
                 let simd_op = r.read_u32_leb()?;

@@ -440,11 +440,16 @@ fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
                 Some(Err(format!("expected ref.extern {:?}, got {}", exp, actual)))
             }
         }
-        WastRet::Core(WastRetCore::RefFunc(_)) => {
+        WastRet::Core(WastRetCore::RefFunc(_))
+        | WastRet::Core(WastRetCore::RefAny)
+        | WastRet::Core(WastRetCore::RefEq)
+        | WastRet::Core(WastRetCore::RefI31)
+        | WastRet::Core(WastRetCore::RefStruct)
+        | WastRet::Core(WastRetCore::RefArray) => {
             if actual != -1i64 {
                 Some(Ok(()))
             } else {
-                Some(Err("expected non-null ref.func, got null".into()))
+                Some(Err("expected non-null reference, got null".into()))
             }
         }
         _ => None,

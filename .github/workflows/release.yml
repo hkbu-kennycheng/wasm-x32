@@ -1,0 +1,88 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Build & Package (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64-lp64
+            target: x86_64-unknown-linux-gnu
+            install_x32: false
+          - label: linux-x86_64-x32
+            target: x86_64-unknown-linux-gnux32
+            install_x32: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install x32 multilib toolchain
+        if: matrix.install_x32
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-multilib
+          rustup target add x86_64-unknown-linux-gnux32
+
+      - name: Build release binaries & Sightglass engine
+        shell: bash
+        run: |
+          cargo build --release --target ${{ matrix.target }} \
+            --bin wasm-x32-cli \
+            --bin wasm-x32-spec \
+            -p wasm-x32-sightglass
+
+      - name: Stage release tarball & SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          PKG="wasm-x32-${TAG}-${{ matrix.label }}"
+          mkdir -p "dist/${PKG}"
+          cp "target/${{ matrix.target }}/release/wasm-x32-cli" "dist/${PKG}/"
+          cp "target/${{ matrix.target }}/release/wasm-x32-spec" "dist/${PKG}/"
+          cp "target/${{ matrix.target }}/release/libwasm_x32_sightglass.so" "dist/${PKG}/"
+          cp README.md "dist/${PKG}/"
+          strip "dist/${PKG}/wasm-x32-cli" "dist/${PKG}/wasm-x32-spec" "dist/${PKG}/libwasm_x32_sightglass.so" || true
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          ls -lh dist/
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.label }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --title "wasm-x32 ${GITHUB_REF_NAME}" \
+            --generate-notes

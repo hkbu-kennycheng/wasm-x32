@@ -49,8 +49,8 @@ impl ValType {
             0x7D => Ok(Self::F32),
             0x7C => Ok(Self::F64),
             0x7B => Ok(Self::V128),
-            0x70 => Ok(Self::FuncRef),
-            0x6F => Ok(Self::ExternRef),
+            0x70 | 0x72 => Ok(Self::FuncRef),
+            0x6F | 0x6E | 0x6D | 0x6C | 0x6B | 0x6A | 0x71 | 0x73 => Ok(Self::ExternRef),
             other => Err(DecodeError::InvalidValType(other)),
         }
     }
@@ -532,25 +532,70 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                 let _ = info.name(name_span);
             }
             1 => {
-                // Type section
+                // Type section (Wasm 2.0 func + Wasm 3.0 GC struct/array/sub/rec)
+                let parse_storage_type = |sr: &mut Reader<'_>| -> Result<(), DecodeError> {
+                    let b = sr.read_u8()?;
+                    match b {
+                        0x78 | 0x77 => Ok(()), // i8, i16 packed storage types
+                        0x63 | 0x64 => { let _ = sr.read_i64_leb()?; Ok(()) }
+                        _ => { let _ = ValType::from_byte(b)?; Ok(()) }
+                    }
+                };
+                let parse_subtype = |sr: &mut Reader<'_>, types: &mut Vec<FuncType>| -> Result<(), DecodeError> {
+                    let mut tag = sr.read_u8()?;
+                    if tag == 0x50 || tag == 0x4F {
+                        let n_supers = sr.read_u32_leb()?;
+                        for _ in 0..n_supers { let _ = sr.read_u32_leb()?; }
+                        tag = sr.read_u8()?;
+                    }
+                    match tag {
+                        0x60 => {
+                            let n_params = sr.read_u32_leb()?;
+                            let mut params = Vec::with_capacity(n_params as usize);
+                            for _ in 0..n_params {
+                                params.push(sr.read_val_type()?);
+                            }
+                            let n_results = sr.read_u32_leb()?;
+                            let mut results = Vec::with_capacity(n_results as usize);
+                            for _ in 0..n_results {
+                                results.push(sr.read_val_type()?);
+                            }
+                            types.push(FuncType { params, results });
+                            Ok(())
+                        }
+                        0x5F => {
+                            // struct: vec(fieldtype)
+                            let n_fields = sr.read_u32_leb()?;
+                            for _ in 0..n_fields {
+                                parse_storage_type(sr)?;
+                                let _mut = sr.read_u8()?;
+                            }
+                            types.push(FuncType { params: Vec::new(), results: Vec::new() });
+                            Ok(())
+                        }
+                        0x5E => {
+                            // array: fieldtype
+                            parse_storage_type(sr)?;
+                            let _mut = sr.read_u8()?;
+                            types.push(FuncType { params: Vec::new(), results: Vec::new() });
+                            Ok(())
+                        }
+                        other => Err(DecodeError::InvalidTypeTag(other)),
+                    }
+                };
                 let count = sr.read_u32_leb()?;
                 info.types.reserve(count as usize);
                 for _ in 0..count {
-                    let tag = sr.read_u8()?;
-                    if tag != 0x60 {
-                        return Err(DecodeError::InvalidTypeTag(tag));
+                    let peek = sr.data.get(sr.pos).copied().ok_or(DecodeError::UnexpectedEof)?;
+                    if peek == 0x4E {
+                        let _ = sr.read_u8()?;
+                        let rec_n = sr.read_u32_leb()?;
+                        for _ in 0..rec_n {
+                            parse_subtype(&mut sr, &mut info.types)?;
+                        }
+                    } else {
+                        parse_subtype(&mut sr, &mut info.types)?;
                     }
-                    let n_params = sr.read_u32_leb()?;
-                    let mut params = Vec::with_capacity(n_params as usize);
-                    for _ in 0..n_params {
-                        params.push(sr.read_val_type()?);
-                    }
-                    let n_results = sr.read_u32_leb()?;
-                    let mut results = Vec::with_capacity(n_results as usize);
-                    for _ in 0..n_results {
-                        results.push(sr.read_val_type()?);
-                    }
-                    info.types.push(FuncType { params, results });
                 }
             }
             2 => {
