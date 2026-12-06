@@ -1300,6 +1300,80 @@ pub struct RuntimeTables {
     pub func_refs: *const usize,
     pub num_funcs: usize,
     pub gc_heap: Vec<GcObject>,
+    pub type_supers: Vec<Option<u32>>,
+    pub func_type_indices: Vec<u32>,
+}
+
+fn is_subtype(supers: &[Option<u32>], mut actual: u32, target: u32) -> bool {
+    for _ in 0..64 {
+        if actual == target {
+            return true;
+        }
+        match supers.get(actual as usize).copied().flatten() {
+            Some(sup) => actual = sup,
+            None => return false,
+        }
+    }
+    false
+}
+
+pub extern "C" fn wasm_x32_ref_test(
+    vmctx: *mut VMContext,
+    val: i64,
+    target_ht: i64,
+    nullable: u32,
+) -> u32 {
+    if val == -1i64 {
+        return if nullable != 0 { 1 } else { 0 };
+    }
+    if vmctx.is_null() {
+        return 0;
+    }
+    let ctx = unsafe { &*vmctx };
+    let u = val as u64;
+    let is_i31 = (u & 0x4000_0000_0000_0000) != 0;
+    let is_gc_obj = (u & GC_REF_TAG) != 0;
+    let is_func = !is_i31 && !is_gc_obj;
+
+    match target_ht {
+        // Bottom types: none (-15), nofunc (-14), noextern (-13) — never match non-null
+        -15 | -14 | -13 => 0,
+        // func (-16)
+        -16 => if is_func { 1 } else { 0 },
+        // extern (-17)
+        -17 => 1,
+        // any (-18)
+        -18 => 1,
+        // eq (-19)
+        -19 => if is_i31 || is_gc_obj { 1 } else { 0 },
+        // i31 (-20)
+        -20 => if is_i31 { 1 } else { 0 },
+        // struct (-21) / array (-22)
+        -21 | -22 => {
+            if !is_gc_obj || ctx.tables_ptr == 0 { return 0; }
+            let Some(oid) = gc_obj_index(val) else { return 0; };
+            let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
+            let Some(obj) = rt.gc_heap.get(oid) else { return 0; };
+            if target_ht == -21 { (!obj.is_array) as u32 } else { obj.is_array as u32 }
+        }
+        // Concrete type index >= 0
+        ti if ti >= 0 => {
+            if ctx.tables_ptr == 0 { return 0; }
+            let target_ti = ti as u32;
+            let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
+            if is_gc_obj {
+                let Some(oid) = gc_obj_index(val) else { return 0; };
+                let Some(obj) = rt.gc_heap.get(oid) else { return 0; };
+                is_subtype(&rt.type_supers, obj.type_idx, target_ti) as u32
+            } else if is_func {
+                let Some(&actual_ti) = rt.func_type_indices.get(val as usize) else { return 0; };
+                is_subtype(&rt.type_supers, actual_ti, target_ti) as u32
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
 }
 
 fn gc_obj_index(obj_ref: i64) -> Option<usize> {

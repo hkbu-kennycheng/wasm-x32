@@ -213,6 +213,22 @@ impl SpecInstance {
             }
         }
         let mut func_type_hashes = vec![0u64; total_funcs];
+        let mut func_type_indices = vec![u32::MAX; total_funcs];
+        let mut imp_f = 0usize;
+        for imp in &module.imports {
+            if let ImportKind::Func(ti) = imp.kind {
+                if imp_f < total_funcs {
+                    func_type_indices[imp_f] = ti.0;
+                }
+                imp_f += 1;
+            }
+        }
+        for (li, ti) in module.func_types.iter().enumerate() {
+            let fi = module.num_imported_funcs as usize + li;
+            if fi < total_funcs {
+                func_type_indices[fi] = ti.0;
+            }
+        }
         for fi in 0..total_funcs {
             if let Some(ft) = module.func_type_of(FuncIdx(fi as u32)) {
                 func_type_hashes[fi] = ft.canonical_hash();
@@ -231,6 +247,8 @@ impl SpecInstance {
             func_refs: if func_refs.is_empty() { core::ptr::null() } else { func_refs.as_ptr() },
             num_funcs: total_funcs,
             gc_heap: Vec::new(),
+            type_supers: module.type_supers.clone(),
+            func_type_indices,
         });
         let simdutf = Box::new(SimdUtfHelperTable::resolve());
         let mut vmctx = VMContext::new(memories.first(), globals_ptr, &*simdutf);

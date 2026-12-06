@@ -193,6 +193,7 @@ pub struct DataSegment {
 pub struct ModuleInfo {
     pub types: Vec<FuncType>,
     pub gc_types: Vec<GcTypeDef>,
+    pub type_supers: Vec<Option<u32>>,
     pub imports: Vec<ImportDecl>,
     pub num_imported_funcs: u32,
     pub func_types: Vec<TypeIdx>,
@@ -515,6 +516,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
     let mut info = ModuleInfo {
         types: Vec::new(),
         gc_types: Vec::new(),
+        type_supers: Vec::new(),
         imports: Vec::new(),
         num_imported_funcs: 0,
         func_types: Vec::new(),
@@ -564,11 +566,15 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         _ => Ok(StorageType::Val(ValType::from_byte(b)?)),
                     }
                 };
-                let parse_subtype = |sr: &mut Reader<'_>, types: &mut Vec<FuncType>, gc_types: &mut Vec<GcTypeDef>, rec_tag: u64| -> Result<(), DecodeError> {
+                let parse_subtype = |sr: &mut Reader<'_>, types: &mut Vec<FuncType>, gc_types: &mut Vec<GcTypeDef>, type_supers: &mut Vec<Option<u32>>, rec_tag: u64| -> Result<(), DecodeError> {
                     let mut tag = sr.read_u8()?;
+                    let mut sup: Option<u32> = None;
                     if tag == 0x50 || tag == 0x4F {
                         let n_supers = sr.read_u32_leb()?;
-                        for _ in 0..n_supers { let _ = sr.read_u32_leb()?; }
+                        for si in 0..n_supers {
+                            let s = sr.read_u32_leb()?;
+                            if si == 0 { sup = Some(s); }
+                        }
                         tag = sr.read_u8()?;
                     }
                     match tag {
@@ -584,7 +590,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                                 results.push(sr.read_val_type()?);
                             }
                             types.push(FuncType { params, results, rec_group_tag: rec_tag });
-                            gc_types.push(GcTypeDef::Func);
+                            gc_types.push(GcTypeDef::Func); type_supers.push(sup);
                             Ok(())
                         }
                         0x5F => {
@@ -595,14 +601,14 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                                 let _mut = sr.read_u8()?;
                             }
                             types.push(FuncType { params: Vec::new(), results: Vec::new(), rec_group_tag: rec_tag });
-                            gc_types.push(GcTypeDef::Struct(fields));
+                            gc_types.push(GcTypeDef::Struct(fields)); type_supers.push(sup);
                             Ok(())
                         }
                         0x5E => {
                             let elem = parse_storage_type(sr)?;
                             let _mut = sr.read_u8()?;
                             types.push(FuncType { params: Vec::new(), results: Vec::new(), rec_group_tag: rec_tag });
-                            gc_types.push(GcTypeDef::Array(elem));
+                            gc_types.push(GcTypeDef::Array(elem)); type_supers.push(sup);
                             Ok(())
                         }
                         other => Err(DecodeError::InvalidTypeTag(other)),
@@ -621,10 +627,10 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             } else {
                                 0
                             };
-                            parse_subtype(&mut sr, &mut info.types, &mut info.gc_types, tag)?;
+                            parse_subtype(&mut sr, &mut info.types, &mut info.gc_types, &mut info.type_supers, tag)?;
                         }
                     } else {
-                        parse_subtype(&mut sr, &mut info.types, &mut info.gc_types, 0)?;
+                        parse_subtype(&mut sr, &mut info.types, &mut info.gc_types, &mut info.type_supers, 0)?;
                     }
                 }
             }

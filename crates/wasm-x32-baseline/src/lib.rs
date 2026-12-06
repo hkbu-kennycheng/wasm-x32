@@ -22,7 +22,7 @@
 use wasm_x32_asm::{Assembler, Cond, Gpr, Label, TrapCode, Xmm};
 use wasm_x32_frontend::{FuncIdx, ImportKind, ModuleInfo, ValType};
 use wasm_x32_frontend::{GcTypeDef, StorageType};
-use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_base_len, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_memory_size_n, wasm_x32_elem_drop, wasm_x32_resolve_call_indirect, wasm_x32_table_copy, wasm_x32_table_fill, wasm_x32_table_get, wasm_x32_table_grow, wasm_x32_table_init, wasm_x32_table_set, wasm_x32_table_size, wasm_x32_struct_new, wasm_x32_struct_new_default, wasm_x32_struct_get, wasm_x32_struct_set, wasm_x32_array_new, wasm_x32_array_new_fixed, wasm_x32_array_get, wasm_x32_array_set, wasm_x32_array_len, wasm_x32_array_fill, wasm_x32_array_copy, ExecutableCode, VMContext};
+use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_base_len, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_memory_size_n, wasm_x32_elem_drop, wasm_x32_resolve_call_indirect, wasm_x32_table_copy, wasm_x32_table_fill, wasm_x32_table_get, wasm_x32_table_grow, wasm_x32_table_init, wasm_x32_table_set, wasm_x32_table_size, wasm_x32_struct_new, wasm_x32_struct_new_default, wasm_x32_struct_get, wasm_x32_struct_set, wasm_x32_array_new, wasm_x32_array_new_fixed, wasm_x32_array_get, wasm_x32_array_set, wasm_x32_array_len, wasm_x32_array_fill, wasm_x32_array_copy, wasm_x32_ref_test, ExecutableCode, VMContext};
 use wasm_x32_simdutf::x32_simdutf_validate_utf8;
 
 mod simd;
@@ -828,6 +828,13 @@ pub fn compile_function(
                         0 | 1 | 6 | 7 | 11 | 12 | 13 | 14 | 16 => { let _ = r.read_u32_leb()?; }
                         2 | 3 | 4 | 5 | 8 | 17 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
                         15 | 26..=30 => {}
+                        20..=23 => { let _ = r.read_i64_leb()?; }
+                        24 | 25 => {
+                            let _flags = r.read_u8()?;
+                            let _depth = r.read_u32_leb()?;
+                            let _src_ht = r.read_i64_leb()?;
+                            let _dst_ht = r.read_i64_leb()?;
+                        }
                         _ => return Err(format!("unsupported 0xFB GC sub-opcode {}", sub)),
                     }
                 }
@@ -2824,6 +2831,68 @@ pub fn compile_function(
                         a.test_rr32(Gpr::Rax, Gpr::Rax);
                         a.jcc(Cond::E, trap_oob);
                         need_oob_stub = true;
+                        last_was_v128 = false;
+                    }
+                    20 | 21 => {
+                        // ref.test (20, non-null) / ref.test null (21, nullable)
+                        let ht = r.read_i64_leb()?;
+                        let nullable = if sub == 21 { 1 } else { 0 };
+                        a.pop(Gpr::Rsi); // val
+                        a.mov_ri32(Gpr::Rcx, nullable);
+                        a.mov_ri64(Gpr::Rdx, ht as u64);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_ref_test as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.push(Gpr::Rax);
+                        last_was_v128 = false;
+                    }
+                    22 | 23 => {
+                        // ref.cast (22, non-null) / ref.cast null (23, nullable)
+                        let ht = r.read_i64_leb()?;
+                        let nullable = if sub == 23 { 1 } else { 0 };
+                        a.mov_rm64(Gpr::Rsi, Gpr::Rsp, 0); // peek val
+                        a.mov_ri32(Gpr::Rcx, nullable);
+                        a.mov_ri64(Gpr::Rdx, ht as u64);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_ref_test as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_indirect);
+                        need_indirect_stub = true;
+                        last_was_v128 = false;
+                    }
+                    24 | 25 => {
+                        // br_on_cast (24) / br_on_cast_fail (25)
+                        let flags = r.read_u8()?;
+                        let depth = r.read_u32_leb()? as usize;
+                        let _src_ht = r.read_i64_leb()?;
+                        let dst_ht = r.read_i64_leb()?;
+                        let dst_nullable = ((flags >> 1) & 1) as i32;
+                        a.mov_rm64(Gpr::Rsi, Gpr::Rsp, 0); // peek val
+                        a.mov_ri32(Gpr::Rcx, dst_nullable);
+                        a.mov_ri64(Gpr::Rdx, dst_ht as u64);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_ref_test as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        let skip = a.create_label();
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        if sub == 24 {
+                            // br_on_cast: branch if test != 0
+                            a.jcc(Cond::E, skip);
+                        } else {
+                            // br_on_cast_fail: branch if test == 0
+                            a.jcc(Cond::Ne, skip);
+                        }
+                        let idx = ctrl.len().saturating_sub(1 + depth);
+                        let tf = ctrl[idx];
+                        emit_unwind_and_jmp(&mut a, &tf);
+                        a.bind_label(skip);
                         last_was_v128 = false;
                     }
                     26 | 27 => {
