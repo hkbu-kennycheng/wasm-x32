@@ -1293,10 +1293,11 @@ pub struct GcObject {
 }
 
 pub struct RuntimeTables {
-    pub tables: Vec<Vec<u32>>,
+    pub tables: Vec<Vec<i64>>,
     pub table_max: Vec<Option<u32>>,
     pub elem_segments: Vec<Vec<u32>>,
     pub func_type_hashes: Vec<u64>,
+    pub type_hashes: Vec<u64>,
     pub func_refs: *const usize,
     pub num_funcs: usize,
     pub gc_heap: Vec<GcObject>,
@@ -1304,9 +1305,13 @@ pub struct RuntimeTables {
     pub func_type_indices: Vec<u32>,
 }
 
-fn is_subtype(supers: &[Option<u32>], mut actual: u32, target: u32) -> bool {
+fn is_subtype(supers: &[Option<u32>], hashes: &[u64], mut actual: u32, target: u32) -> bool {
+    let target_h = hashes.get(target as usize).copied().unwrap_or(0);
     for _ in 0..64 {
         if actual == target {
+            return true;
+        }
+        if target_h != 0 && hashes.get(actual as usize).copied() == Some(target_h) {
             return true;
         }
         match supers.get(actual as usize).copied().flatten() {
@@ -1364,10 +1369,10 @@ pub extern "C" fn wasm_x32_ref_test(
             if is_gc_obj {
                 let Some(oid) = gc_obj_index(val) else { return 0; };
                 let Some(obj) = rt.gc_heap.get(oid) else { return 0; };
-                is_subtype(&rt.type_supers, obj.type_idx, target_ti) as u32
+                is_subtype(&rt.type_supers, &rt.type_hashes, obj.type_idx, target_ti) as u32
             } else if is_func {
                 let Some(&actual_ti) = rt.func_type_indices.get(val as usize) else { return 0; };
-                is_subtype(&rt.type_supers, actual_ti, target_ti) as u32
+                is_subtype(&rt.type_supers, &rt.type_hashes, actual_ti, target_ti) as u32
             } else {
                 0
             }
@@ -1627,7 +1632,7 @@ pub extern "C" fn wasm_x32_table_get(
     let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
     let Some(tbl) = rt.tables.get(table_idx as usize) else { return 0; };
     let Some(&v) = tbl.get(idx as usize) else { return 0; };
-    unsafe { *out_val = if v == u32::MAX { -1i64 } else { v as i64 }; }
+    unsafe { *out_val = v; }
     1
 }
 
@@ -1643,7 +1648,7 @@ pub extern "C" fn wasm_x32_table_set(
     let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
     let Some(tbl) = rt.tables.get_mut(table_idx as usize) else { return 0; };
     let Some(slot) = tbl.get_mut(idx as usize) else { return 0; };
-    *slot = if val == -1i64 { u32::MAX } else { val as u32 };
+    *slot = val;
     1
 }
 
@@ -1680,8 +1685,7 @@ pub extern "C" fn wasm_x32_table_grow(
     if new_len > 1_000_000 {
         return -1;
     }
-    let fill_v = if init_val == -1i64 { u32::MAX } else { init_val as u32 };
-    tbl.resize(new_len as usize, fill_v);
+    tbl.resize(new_len as usize, init_val);
     old_len as i64
 }
 
@@ -1700,10 +1704,9 @@ pub extern "C" fn wasm_x32_table_fill(
     if (dst as u64) + (len as u64) > (tbl.len() as u64) {
         return 0;
     }
-    let fill_v = if val == -1i64 { u32::MAX } else { val as u32 };
     let d = dst as usize;
     let n = len as usize;
-    tbl[d..d + n].fill(fill_v);
+    tbl[d..d + n].fill(val);
     1
 }
 
@@ -1727,7 +1730,7 @@ pub extern "C" fn wasm_x32_table_init(
     let s = src as usize;
     let d = dst as usize;
     let n = len as usize;
-    tbl[d..d + n].copy_from_slice(&elem[s..s + n]);
+    for i in 0..n { let v = elem[s + i]; tbl[d + i] = if v == u32::MAX { -1i64 } else { v as i64 }; }
     1
 }
 
@@ -1789,12 +1792,13 @@ pub extern "C" fn wasm_x32_resolve_call_indirect(
     let Some(tbl) = rt.tables.get(table_idx as usize) else {
         return 0;
     };
-    let Some(&func_idx) = tbl.get(elem_idx as usize) else {
+    let Some(&raw_ref) = tbl.get(elem_idx as usize) else {
         return 0;
     };
-    if func_idx == u32::MAX || (func_idx as usize) >= rt.num_funcs {
+    if raw_ref < 0 || (raw_ref as u64) >= (rt.num_funcs as u64) {
         return 0;
     }
+    let func_idx = raw_ref as u32;
     if rt.func_type_hashes.get(func_idx as usize).copied() != Some(expected_type_hash) {
         return 0;
     }

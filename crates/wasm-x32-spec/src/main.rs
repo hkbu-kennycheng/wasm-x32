@@ -189,10 +189,10 @@ impl SpecInstance {
             }
             compiled.insert(fi, res);
         }
-        let mut tables_vec: Vec<Vec<u32>> = imported_tables
+        let mut tables_vec: Vec<Vec<i64>> = imported_tables
             .iter()
-            .map(|&(min, _)| vec![u32::MAX; min as usize])
-            .chain(module.tables.iter().map(|t| vec![u32::MAX; t.min as usize]))
+            .map(|&(min, _)| vec![-1i64; min as usize])
+            .chain(module.tables.iter().map(|t| vec![-1i64; t.min as usize]))
             .collect();
         let mut elem_segs_rt: Vec<Vec<u32>> = Vec::with_capacity(module.elem_segments.len());
         for es in &module.elem_segments {
@@ -207,7 +207,7 @@ impl SpecInstance {
                     return Err("active elem segment out of bounds".into());
                 }
                 for (i, &fi) in es.func_indices.iter().enumerate() {
-                    tbl[start + i] = fi;
+                    tbl[start + i] = if fi == u32::MAX { -1i64 } else { fi as i64 };
                 }
                 elem_segs_rt.push(Vec::new());
             }
@@ -239,11 +239,23 @@ impl SpecInstance {
             .map(|&(_, max)| max)
             .chain(module.tables.iter().map(|t| t.max))
             .collect();
+        let type_hashes: Vec<u64> = module
+            .types
+            .iter()
+            .enumerate()
+            .map(|(ti, ft)| {
+                match module.gc_types.get(ti) {
+                    Some(wasm_x32_frontend::GcTypeDef::Func) => ft.canonical_hash(),
+                    _ => 0,
+                }
+            })
+            .collect();
         let mut rt_tables = Box::new(RuntimeTables {
             tables: tables_vec,
             table_max,
             elem_segments: elem_segs_rt,
             func_type_hashes,
+            type_hashes,
             func_refs: if func_refs.is_empty() { core::ptr::null() } else { func_refs.as_ptr() },
             num_funcs: total_funcs,
             gc_heap: Vec::new(),
