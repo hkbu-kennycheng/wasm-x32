@@ -327,26 +327,35 @@ impl LinearMemory {
                 .extend(extra)
                 .map_err(|e| format!("VA budget exhausted on grow: {:?}", e))?;
             let new_ptr = unsafe {
-                mremap(
-                    self.base as *mut c_void,
-                    self.reserved_len,
+                mmap(
+                    core::ptr::null_mut(),
                     needed_reserved,
-                    MREMAP_MAYMOVE,
+                    PROT_NONE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
                 )
             };
             if new_ptr == MAP_FAILED {
-                return Err("mremap failed on LinearMemory::grow".to_string());
+                return Err("mmap failed on LinearMemory::grow".to_string());
             }
+            if new_active > 0 {
+                let rc = unsafe { mprotect(new_ptr, new_active, PROT_READ | PROT_WRITE) };
+                if rc != 0 {
+                    unsafe { munmap(new_ptr, needed_reserved); }
+                    return Err("mprotect RW failed on LinearMemory::grow".to_string());
+                }
+            }
+            if self.active_len > 0 {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(self.base, new_ptr as *mut u8, self.active_len);
+                }
+            }
+            unsafe { munmap(self.base as *mut c_void, self.reserved_len); }
             self.base = new_ptr as *mut u8;
             self.reserved_len = needed_reserved;
-            // Ensure trailing 64 KiB micro-guard stays PROT_NONE
-            unsafe {
-                mprotect(
-                    self.base.add(new_active) as *mut c_void,
-                    MICRO_GUARD_SIZE,
-                    PROT_NONE,
-                );
-            }
+            self.active_len = new_active;
+            return Ok(old_pages);
         }
         if new_active > self.active_len {
             let rc = unsafe {

@@ -47,6 +47,7 @@ impl SpecInstance {
         let mut imported_func_ptrs: Vec<usize> = Vec::new();
         let mut imported_globals: Vec<(i64, i64)> = Vec::new();
         let mut imported_tables: Vec<(u32, Option<u32>)> = Vec::new();
+        let mut imported_mems: Vec<(u32, Option<u32>)> = Vec::new();
         for imp in &module.imports {
             let key = (module.name(imp.module).to_string(), module.name(imp.field).to_string());
             match imp.kind {
@@ -83,6 +84,7 @@ impl SpecInstance {
                     if emin < plan.min_pages || !max_ok {
                         return Err("import memory limits mismatch".into());
                     }
+                    imported_mems.push((emin, emax));
                 }
                 ImportKind::Table { min, max } => {
                     let Some(&(emin, emax)) = env.tables.get(&key) else {
@@ -114,8 +116,12 @@ impl SpecInstance {
             }
         }
         let mut mems_vec: Vec<LinearMemory> = Vec::with_capacity(module.memories.len());
-        for plan in &module.memories {
-            mems_vec.push(LinearMemory::new(plan.min_pages, plan.max_pages)?);
+        for (mi, plan) in module.memories.iter().enumerate() {
+            let (min_p, max_p) = imported_mems
+                .get(mi)
+                .copied()
+                .unwrap_or((plan.min_pages, plan.max_pages));
+            mems_vec.push(LinearMemory::new(min_p, max_p)?);
         }
         let mut memories = Box::new(mems_vec);
         let mut data_segs_vec: Vec<Vec<u8>> = Vec::with_capacity(module.data_segments.len());
