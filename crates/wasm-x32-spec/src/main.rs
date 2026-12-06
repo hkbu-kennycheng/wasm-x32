@@ -719,7 +719,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                                 let lo = kept._globals.get((gidx as usize) * 2).copied().unwrap_or(0);
                                 let hi = kept._globals.get((gidx as usize) * 2 + 1).copied().unwrap_or(0);
                                 let is_mut = kept.module.globals.get(gidx as usize).map(|g| g.mutable).unwrap_or(false);
-                                if !is_mut {
+                                if !is_mut && vt != ValType::FuncRef && vt != ValType::ExternRef {
                                     env.globals.insert((name.to_string(), gname.clone()), (vt, false, lo, hi));
                                 }
                             }
