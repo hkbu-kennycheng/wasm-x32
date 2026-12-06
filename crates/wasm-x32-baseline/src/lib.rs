@@ -21,6 +21,7 @@
 
 use wasm_x32_asm::{Assembler, Cond, Gpr, Label, TrapCode, Xmm};
 use wasm_x32_frontend::{FuncIdx, ImportKind, ModuleInfo, ValType};
+use wasm_x32_frontend::{GcTypeDef, StorageType};
 use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_base_len, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_memory_size_n, wasm_x32_elem_drop, wasm_x32_resolve_call_indirect, wasm_x32_table_copy, wasm_x32_table_fill, wasm_x32_table_get, wasm_x32_table_grow, wasm_x32_table_init, wasm_x32_table_set, wasm_x32_table_size, wasm_x32_struct_new, wasm_x32_struct_new_default, wasm_x32_struct_get, wasm_x32_struct_set, wasm_x32_array_new, wasm_x32_array_new_fixed, wasm_x32_array_get, wasm_x32_array_set, wasm_x32_array_len, wasm_x32_array_fill, wasm_x32_array_copy, ExecutableCode, VMContext};
 use wasm_x32_simdutf::x32_simdutf_validate_utf8;
 
