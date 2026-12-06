@@ -1283,6 +1283,15 @@ pub extern "C" fn wasm_x32_data_drop(vmctx: *mut VMContext, seg_idx: u32) {
 }
 
 
+pub const GC_REF_TAG: u64 = 0x2000_0000_0000_0000;
+
+#[derive(Debug, Clone)]
+pub struct GcObject {
+    pub type_idx: u32,
+    pub is_array: bool,
+    pub fields: Vec<i64>,
+}
+
 pub struct RuntimeTables {
     pub tables: Vec<Vec<u32>>,
     pub table_max: Vec<Option<u32>>,
@@ -1290,6 +1299,246 @@ pub struct RuntimeTables {
     pub func_type_hashes: Vec<u64>,
     pub func_refs: *const usize,
     pub num_funcs: usize,
+    pub gc_heap: Vec<GcObject>,
+}
+
+fn gc_obj_index(obj_ref: i64) -> Option<usize> {
+    if obj_ref == -1i64 {
+        return None;
+    }
+    let u = obj_ref as u64;
+    if (u & GC_REF_TAG) == 0 {
+        return None;
+    }
+    let id = (u & !GC_REF_TAG) as usize;
+    id.checked_sub(1)
+}
+
+fn apply_gc_load_mode(raw: i64, mode: u32) -> i64 {
+    match mode {
+        1 => (raw as i8) as i32 as i64,
+        2 => (raw as u8) as i64,
+        3 => (raw as i16) as i32 as i64,
+        4 => (raw as u16) as i64,
+        _ => raw,
+    }
+}
+
+pub extern "C" fn wasm_x32_struct_new(
+    vmctx: *mut VMContext,
+    type_idx: u32,
+    vals_ptr: *const i64,
+    n_fields: u32,
+) -> i64 {
+    if vmctx.is_null() { return -1; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return -1; }
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let mut fields = Vec::with_capacity(n_fields as usize);
+    if n_fields > 0 && !vals_ptr.is_null() {
+        for i in 0..(n_fields as usize) {
+            fields.push(unsafe { *vals_ptr.add(i) });
+        }
+    }
+    rt.gc_heap.push(GcObject { type_idx, is_array: false, fields });
+    (GC_REF_TAG | (rt.gc_heap.len() as u64)) as i64
+}
+
+pub extern "C" fn wasm_x32_struct_new_default(
+    vmctx: *mut VMContext,
+    type_idx: u32,
+    n_fields: u32,
+    ref_mask: u64,
+) -> i64 {
+    if vmctx.is_null() { return -1; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return -1; }
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let mut fields = Vec::with_capacity(n_fields as usize);
+    for i in 0..(n_fields as usize) {
+        let is_ref = i < 64 && ((ref_mask >> i) & 1) != 0;
+        fields.push(if is_ref { -1i64 } else { 0i64 });
+    }
+    rt.gc_heap.push(GcObject { type_idx, is_array: false, fields });
+    (GC_REF_TAG | (rt.gc_heap.len() as u64)) as i64
+}
+
+pub extern "C" fn wasm_x32_struct_get(
+    vmctx: *mut VMContext,
+    obj_ref: i64,
+    field_idx: u32,
+    mode: u32,
+    out_val: *mut i64,
+) -> u32 {
+    if vmctx.is_null() || out_val.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return 0; }
+    let Some(oid) = gc_obj_index(obj_ref) else { return 0; };
+    let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
+    let Some(obj) = rt.gc_heap.get(oid) else { return 0; };
+    let Some(&raw) = obj.fields.get(field_idx as usize) else { return 0; };
+    unsafe { *out_val = apply_gc_load_mode(raw, mode); }
+    1
+}
+
+pub extern "C" fn wasm_x32_struct_set(
+    vmctx: *mut VMContext,
+    obj_ref: i64,
+    field_idx: u32,
+    val: i64,
+) -> u32 {
+    if vmctx.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return 0; }
+    let Some(oid) = gc_obj_index(obj_ref) else { return 0; };
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let Some(obj) = rt.gc_heap.get_mut(oid) else { return 0; };
+    let Some(slot) = obj.fields.get_mut(field_idx as usize) else { return 0; };
+    *slot = val;
+    1
+}
+
+pub extern "C" fn wasm_x32_array_new(
+    vmctx: *mut VMContext,
+    type_idx: u32,
+    init_val: i64,
+    len: u32,
+) -> i64 {
+    if vmctx.is_null() || len > 1_000_000 { return -1; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return -1; }
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    rt.gc_heap.push(GcObject {
+        type_idx,
+        is_array: true,
+        fields: vec![init_val; len as usize],
+    });
+    (GC_REF_TAG | (rt.gc_heap.len() as u64)) as i64
+}
+
+pub extern "C" fn wasm_x32_array_new_fixed(
+    vmctx: *mut VMContext,
+    type_idx: u32,
+    vals_ptr: *const i64,
+    len: u32,
+) -> i64 {
+    if vmctx.is_null() { return -1; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return -1; }
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let mut fields = Vec::with_capacity(len as usize);
+    if len > 0 && !vals_ptr.is_null() {
+        for i in 0..(len as usize) {
+            fields.push(unsafe { *vals_ptr.add(i) });
+        }
+    }
+    rt.gc_heap.push(GcObject { type_idx, is_array: true, fields });
+    (GC_REF_TAG | (rt.gc_heap.len() as u64)) as i64
+}
+
+pub extern "C" fn wasm_x32_array_get(
+    vmctx: *mut VMContext,
+    obj_ref: i64,
+    idx: u32,
+    mode: u32,
+    out_val: *mut i64,
+) -> u32 {
+    if vmctx.is_null() || out_val.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return 0; }
+    let Some(oid) = gc_obj_index(obj_ref) else { return 0; };
+    let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
+    let Some(obj) = rt.gc_heap.get(oid) else { return 0; };
+    let Some(&raw) = obj.fields.get(idx as usize) else { return 0; };
+    unsafe { *out_val = apply_gc_load_mode(raw, mode); }
+    1
+}
+
+pub extern "C" fn wasm_x32_array_set(
+    vmctx: *mut VMContext,
+    obj_ref: i64,
+    idx: u32,
+    val: i64,
+) -> u32 {
+    if vmctx.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return 0; }
+    let Some(oid) = gc_obj_index(obj_ref) else { return 0; };
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let Some(obj) = rt.gc_heap.get_mut(oid) else { return 0; };
+    let Some(slot) = obj.fields.get_mut(idx as usize) else { return 0; };
+    *slot = val;
+    1
+}
+
+pub extern "C" fn wasm_x32_array_len(
+    vmctx: *mut VMContext,
+    obj_ref: i64,
+    out_len: *mut i64,
+) -> u32 {
+    if vmctx.is_null() || out_len.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return 0; }
+    let Some(oid) = gc_obj_index(obj_ref) else { return 0; };
+    let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
+    let Some(obj) = rt.gc_heap.get(oid) else { return 0; };
+    unsafe { *out_len = obj.fields.len() as i64; }
+    1
+}
+
+pub extern "C" fn wasm_x32_array_fill(
+    vmctx: *mut VMContext,
+    obj_ref: i64,
+    dst: u32,
+    val: i64,
+    len: u32,
+) -> u32 {
+    if vmctx.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return 0; }
+    let Some(oid) = gc_obj_index(obj_ref) else { return 0; };
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let Some(obj) = rt.gc_heap.get_mut(oid) else { return 0; };
+    if (dst as u64) + (len as u64) > (obj.fields.len() as u64) {
+        return 0;
+    }
+    let d = dst as usize;
+    let n = len as usize;
+    obj.fields[d..d + n].fill(val);
+    1
+}
+
+pub extern "C" fn wasm_x32_array_copy(
+    vmctx: *mut VMContext,
+    dst_ref: i64,
+    dst_idx: u32,
+    src_ref: i64,
+    src_idx: u32,
+    len: u32,
+) -> u32 {
+    if vmctx.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return 0; }
+    let Some(doid) = gc_obj_index(dst_ref) else { return 0; };
+    let Some(soid) = gc_obj_index(src_ref) else { return 0; };
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let (Some(dlen), Some(slen)) = (
+        rt.gc_heap.get(doid).map(|o| o.fields.len()),
+        rt.gc_heap.get(soid).map(|o| o.fields.len()),
+    ) else { return 0; };
+    if (dst_idx as u64) + (len as u64) > (dlen as u64) || (src_idx as u64) + (len as u64) > (slen as u64) {
+        return 0;
+    }
+    let d = dst_idx as usize;
+    let s = src_idx as usize;
+    let n = len as usize;
+    if doid == soid {
+        rt.gc_heap[doid].fields.copy_within(s..s + n, d);
+    } else {
+        let tmp = rt.gc_heap[soid].fields[s..s + n].to_vec();
+        rt.gc_heap[doid].fields[d..d + n].copy_from_slice(&tmp);
+    }
+    1
 }
 
 pub extern "C" fn wasm_x32_table_get(

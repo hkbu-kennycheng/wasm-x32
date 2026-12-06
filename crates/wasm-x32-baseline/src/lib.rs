@@ -21,7 +21,7 @@
 
 use wasm_x32_asm::{Assembler, Cond, Gpr, Label, TrapCode, Xmm};
 use wasm_x32_frontend::{FuncIdx, ImportKind, ModuleInfo, ValType};
-use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_base_len, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_memory_size_n, wasm_x32_elem_drop, wasm_x32_resolve_call_indirect, wasm_x32_table_copy, wasm_x32_table_fill, wasm_x32_table_get, wasm_x32_table_grow, wasm_x32_table_init, wasm_x32_table_set, wasm_x32_table_size, ExecutableCode, VMContext};
+use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_base_len, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_memory_size_n, wasm_x32_elem_drop, wasm_x32_resolve_call_indirect, wasm_x32_table_copy, wasm_x32_table_fill, wasm_x32_table_get, wasm_x32_table_grow, wasm_x32_table_init, wasm_x32_table_set, wasm_x32_table_size, wasm_x32_struct_new, wasm_x32_struct_new_default, wasm_x32_struct_get, wasm_x32_struct_set, wasm_x32_array_new, wasm_x32_array_new_fixed, wasm_x32_array_get, wasm_x32_array_set, wasm_x32_array_len, wasm_x32_array_fill, wasm_x32_array_copy, ExecutableCode, VMContext};
 use wasm_x32_simdutf::x32_simdutf_validate_utf8;
 
 mod simd;
@@ -824,7 +824,9 @@ pub fn compile_function(
                 0xFB => {
                     let sub = r.read_u32_leb()?;
                     match sub {
-                        26..=30 => {}
+                        0 | 1 | 6 | 7 | 11 | 12 | 13 | 14 | 16 => { let _ = r.read_u32_leb()?; }
+                        2 | 3 | 4 | 5 | 8 | 17 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
+                        15 | 26..=30 => {}
                         _ => return Err(format!("unsupported 0xFB GC sub-opcode {}", sub)),
                     }
                 }
@@ -2547,6 +2549,282 @@ pub fn compile_function(
             0xFB => {
                 let sub = r.read_u32_leb()?;
                 match sub {
+                    0 => {
+                        // struct.new type_idx
+                        let type_idx = r.read_u32_leb()?;
+                        let fields = match module.gc_types.get(type_idx as usize) {
+                            Some(GcTypeDef::Struct(f)) => f,
+                            _ => return Err(format!("invalid struct type {}", type_idx)),
+                        };
+                        if fields.iter().any(|f| matches!(f, StorageType::Val(ValType::V128))) {
+                            return Err("v128 struct field not supported".into());
+                        }
+                        let n = fields.len();
+                        for i in 0..(n / 2) {
+                            let j = n - 1 - i;
+                            a.mov_rm64(Gpr::Rax, Gpr::Rsp, (i * 8) as i32);
+                            a.mov_rm64(Gpr::Rcx, Gpr::Rsp, (j * 8) as i32);
+                            a.mov_mr64(Gpr::Rsp, (i * 8) as i32, Gpr::Rcx);
+                            a.mov_mr64(Gpr::Rsp, (j * 8) as i32, Gpr::Rax);
+                        }
+                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp); // vals_ptr
+                        a.mov_ri32(Gpr::Rcx, n as i32); // n_fields
+                        a.mov_ri32(Gpr::Rsi, type_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_struct_new as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        if n > 0 {
+                            a.add_ri64(Gpr::Rsp, (n * 8) as i32);
+                        }
+                        a.push(Gpr::Rax);
+                        stack_height = stack_height.saturating_sub(n) + 1;
+                        last_was_v128 = false;
+                    }
+                    1 => {
+                        // struct.new_default type_idx
+                        let type_idx = r.read_u32_leb()?;
+                        let fields = match module.gc_types.get(type_idx as usize) {
+                            Some(GcTypeDef::Struct(f)) => f,
+                            _ => return Err(format!("invalid struct type {}", type_idx)),
+                        };
+                        if fields.iter().any(|f| matches!(f, StorageType::Val(ValType::V128))) {
+                            return Err("v128 struct field not supported".into());
+                        }
+                        let mut ref_mask = 0u64;
+                        for (i, f) in fields.iter().enumerate() {
+                            if i < 64 && matches!(f, StorageType::Val(ValType::FuncRef | ValType::ExternRef)) {
+                                ref_mask |= 1u64 << i;
+                            }
+                        }
+                        a.mov_ri64(Gpr::Rcx, ref_mask);
+                        a.mov_ri32(Gpr::Rdx, fields.len() as i32);
+                        a.mov_ri32(Gpr::Rsi, type_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_struct_new_default as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.push(Gpr::Rax);
+                        stack_height += 1;
+                        last_was_v128 = false;
+                    }
+                    2 | 3 | 4 => {
+                        // struct.get (2), struct.get_s (3), struct.get_u (4)
+                        let type_idx = r.read_u32_leb()?;
+                        let field_idx = r.read_u32_leb()?;
+                        let fty = match module.gc_types.get(type_idx as usize) {
+                            Some(GcTypeDef::Struct(f)) => f.get(field_idx as usize).copied(),
+                            _ => None,
+                        }.ok_or_else(|| format!("invalid struct field {}:{}", type_idx, field_idx))?;
+                        if matches!(fty, StorageType::Val(ValType::V128)) {
+                            return Err("v128 struct.get not supported".into());
+                        }
+                        let mode: i32 = match (sub, fty) {
+                            (3, StorageType::I8) => 1,
+                            (4, StorageType::I8) => 2,
+                            (3, StorageType::I16) => 3,
+                            (4, StorageType::I16) => 4,
+                            _ => 0,
+                        };
+                        a.pop(Gpr::Rsi); // obj_ref
+                        a.sub_ri64(Gpr::Rsp, 8);
+                        a.mov_rr64(Gpr::R8, Gpr::Rsp); // out_val
+                        a.mov_ri32(Gpr::Rcx, mode);
+                        a.mov_ri32(Gpr::Rdx, field_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_struct_get as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_indirect);
+                        need_indirect_stub = true;
+                        last_was_v128 = false;
+                    }
+                    5 => {
+                        // struct.set type_idx field_idx
+                        let _type_idx = r.read_u32_leb()?;
+                        let field_idx = r.read_u32_leb()?;
+                        a.pop(Gpr::Rcx); // val
+                        a.pop(Gpr::Rsi); // obj_ref
+                        stack_height = stack_height.saturating_sub(2);
+                        a.mov_ri32(Gpr::Rdx, field_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_struct_set as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_indirect);
+                        need_indirect_stub = true;
+                        last_was_v128 = false;
+                    }
+                    6 => {
+                        // array.new type_idx: (init_val, len) -> arrayref
+                        let type_idx = r.read_u32_leb()?;
+                        a.pop(Gpr::Rcx); // len
+                        a.pop(Gpr::Rdx); // init_val
+                        stack_height = stack_height.saturating_sub(1);
+                        a.mov_ri32(Gpr::Rsi, type_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_array_new as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.push(Gpr::Rax);
+                        last_was_v128 = false;
+                    }
+                    7 => {
+                        // array.new_default type_idx: (len) -> arrayref
+                        let type_idx = r.read_u32_leb()?;
+                        let elem = match module.gc_types.get(type_idx as usize) {
+                            Some(GcTypeDef::Array(e)) => *e,
+                            _ => return Err(format!("invalid array type {}", type_idx)),
+                        };
+                        let init_val: u64 = if matches!(elem, StorageType::Val(ValType::FuncRef | ValType::ExternRef)) {
+                            u64::MAX
+                        } else {
+                            0
+                        };
+                        a.pop(Gpr::Rcx); // len
+                        a.mov_ri64(Gpr::Rdx, init_val);
+                        a.mov_ri32(Gpr::Rsi, type_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_array_new as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.push(Gpr::Rax);
+                        last_was_v128 = false;
+                    }
+                    8 => {
+                        // array.new_fixed type_idx len
+                        let type_idx = r.read_u32_leb()?;
+                        let len = r.read_u32_leb()? as usize;
+                        for i in 0..(len / 2) {
+                            let j = len - 1 - i;
+                            a.mov_rm64(Gpr::Rax, Gpr::Rsp, (i * 8) as i32);
+                            a.mov_rm64(Gpr::Rcx, Gpr::Rsp, (j * 8) as i32);
+                            a.mov_mr64(Gpr::Rsp, (i * 8) as i32, Gpr::Rcx);
+                            a.mov_mr64(Gpr::Rsp, (j * 8) as i32, Gpr::Rax);
+                        }
+                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp);
+                        a.mov_ri32(Gpr::Rcx, len as i32);
+                        a.mov_ri32(Gpr::Rsi, type_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_array_new_fixed as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        if len > 0 {
+                            a.add_ri64(Gpr::Rsp, (len * 8) as i32);
+                        }
+                        a.push(Gpr::Rax);
+                        stack_height = stack_height.saturating_sub(len) + 1;
+                        last_was_v128 = false;
+                    }
+                    11 | 12 | 13 => {
+                        // array.get (11), array.get_s (12), array.get_u (13)
+                        let type_idx = r.read_u32_leb()?;
+                        let elem = match module.gc_types.get(type_idx as usize) {
+                            Some(GcTypeDef::Array(e)) => *e,
+                            _ => return Err(format!("invalid array type {}", type_idx)),
+                        };
+                        let mode: i32 = match (sub, elem) {
+                            (12, StorageType::I8) => 1,
+                            (13, StorageType::I8) => 2,
+                            (12, StorageType::I16) => 3,
+                            (13, StorageType::I16) => 4,
+                            _ => 0,
+                        };
+                        a.pop(Gpr::Rdx); // idx
+                        a.pop(Gpr::Rsi); // obj_ref
+                        stack_height = stack_height.saturating_sub(1);
+                        a.sub_ri64(Gpr::Rsp, 8);
+                        a.mov_rr64(Gpr::R8, Gpr::Rsp);
+                        a.mov_ri32(Gpr::Rcx, mode);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_array_get as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_oob);
+                        need_oob_stub = true;
+                        last_was_v128 = false;
+                    }
+                    14 => {
+                        // array.set type_idx: (obj_ref, idx, val)
+                        let _type_idx = r.read_u32_leb()?;
+                        a.pop(Gpr::Rcx); // val
+                        a.pop(Gpr::Rdx); // idx
+                        a.pop(Gpr::Rsi); // obj_ref
+                        stack_height = stack_height.saturating_sub(3);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_array_set as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_oob);
+                        need_oob_stub = true;
+                        last_was_v128 = false;
+                    }
+                    15 => {
+                        // array.len: (obj_ref) -> i32
+                        a.pop(Gpr::Rsi);
+                        a.sub_ri64(Gpr::Rsp, 8);
+                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_array_len as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_indirect);
+                        need_indirect_stub = true;
+                        last_was_v128 = false;
+                    }
+                    16 => {
+                        // array.fill type_idx: (obj_ref, dst, val, len)
+                        let _type_idx = r.read_u32_leb()?;
+                        a.pop(Gpr::R8);  // len
+                        a.pop(Gpr::Rcx); // val
+                        a.pop(Gpr::Rdx); // dst
+                        a.pop(Gpr::Rsi); // obj_ref
+                        stack_height = stack_height.saturating_sub(4);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_array_fill as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_oob);
+                        need_oob_stub = true;
+                        last_was_v128 = false;
+                    }
+                    17 => {
+                        // array.copy dst_type src_type: (dst_ref, dst_idx, src_ref, src_idx, len)
+                        let _dst_ty = r.read_u32_leb()?;
+                        let _src_ty = r.read_u32_leb()?;
+                        a.pop(Gpr::R9);  // len
+                        a.pop(Gpr::R8);  // src_idx
+                        a.pop(Gpr::Rcx); // src_ref
+                        a.pop(Gpr::Rdx); // dst_idx
+                        a.pop(Gpr::Rsi); // dst_ref
+                        stack_height = stack_height.saturating_sub(5);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_array_copy as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_oob);
+                        need_oob_stub = true;
+                        last_was_v128 = false;
+                    }
                     26 | 27 => {
                         // any.convert_extern (26) / extern.convert_any (27): identity on 64-bit tagged refs
                     }

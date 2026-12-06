@@ -230,6 +230,7 @@ impl SpecInstance {
             func_type_hashes,
             func_refs: if func_refs.is_empty() { core::ptr::null() } else { func_refs.as_ptr() },
             num_funcs: total_funcs,
+            gc_heap: Vec::new(),
         });
         let simdutf = Box::new(SimdUtfHelperTable::resolve());
         let mut vmctx = VMContext::new(memories.first(), globals_ptr, &*simdutf);

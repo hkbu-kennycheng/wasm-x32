@@ -56,6 +56,20 @@ impl ValType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageType {
+    I8,
+    I16,
+    Val(ValType),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GcTypeDef {
+    Func,
+    Struct(Vec<StorageType>),
+    Array(StorageType),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuncType {
     pub params: Vec<ValType>,
@@ -178,6 +192,7 @@ pub struct DataSegment {
 #[derive(Debug, Clone)]
 pub struct ModuleInfo {
     pub types: Vec<FuncType>,
+    pub gc_types: Vec<GcTypeDef>,
     pub imports: Vec<ImportDecl>,
     pub num_imported_funcs: u32,
     pub func_types: Vec<TypeIdx>,
@@ -499,6 +514,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
 
     let mut info = ModuleInfo {
         types: Vec::new(),
+        gc_types: Vec::new(),
         imports: Vec::new(),
         num_imported_funcs: 0,
         func_types: Vec::new(),
@@ -539,15 +555,16 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
             }
             1 => {
                 // Type section (Wasm 2.0 func + Wasm 3.0 GC struct/array/sub/rec)
-                let parse_storage_type = |sr: &mut Reader<'_>| -> Result<(), DecodeError> {
+                let parse_storage_type = |sr: &mut Reader<'_>| -> Result<StorageType, DecodeError> {
                     let b = sr.read_u8()?;
                     match b {
-                        0x78 | 0x77 => Ok(()), // i8, i16 packed storage types
-                        0x63 | 0x64 => { let _ = sr.read_i64_leb()?; Ok(()) }
-                        _ => { let _ = ValType::from_byte(b)?; Ok(()) }
+                        0x78 => Ok(StorageType::I8),
+                        0x77 => Ok(StorageType::I16),
+                        0x63 | 0x64 => { let _ = sr.read_i64_leb()?; Ok(StorageType::Val(ValType::FuncRef)) }
+                        _ => Ok(StorageType::Val(ValType::from_byte(b)?)),
                     }
                 };
-                let parse_subtype = |sr: &mut Reader<'_>, types: &mut Vec<FuncType>, rec_tag: u64| -> Result<(), DecodeError> {
+                let parse_subtype = |sr: &mut Reader<'_>, types: &mut Vec<FuncType>, gc_types: &mut Vec<GcTypeDef>, rec_tag: u64| -> Result<(), DecodeError> {
                     let mut tag = sr.read_u8()?;
                     if tag == 0x50 || tag == 0x4F {
                         let n_supers = sr.read_u32_leb()?;
@@ -567,23 +584,25 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                                 results.push(sr.read_val_type()?);
                             }
                             types.push(FuncType { params, results, rec_group_tag: rec_tag });
+                            gc_types.push(GcTypeDef::Func);
                             Ok(())
                         }
                         0x5F => {
-                            // struct: vec(fieldtype)
                             let n_fields = sr.read_u32_leb()?;
+                            let mut fields = Vec::with_capacity(n_fields as usize);
                             for _ in 0..n_fields {
-                                parse_storage_type(sr)?;
+                                fields.push(parse_storage_type(sr)?);
                                 let _mut = sr.read_u8()?;
                             }
                             types.push(FuncType { params: Vec::new(), results: Vec::new(), rec_group_tag: rec_tag });
+                            gc_types.push(GcTypeDef::Struct(fields));
                             Ok(())
                         }
                         0x5E => {
-                            // array: fieldtype
-                            parse_storage_type(sr)?;
+                            let elem = parse_storage_type(sr)?;
                             let _mut = sr.read_u8()?;
                             types.push(FuncType { params: Vec::new(), results: Vec::new(), rec_group_tag: rec_tag });
+                            gc_types.push(GcTypeDef::Array(elem));
                             Ok(())
                         }
                         other => Err(DecodeError::InvalidTypeTag(other)),
@@ -602,10 +621,10 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             } else {
                                 0
                             };
-                            parse_subtype(&mut sr, &mut info.types, tag)?;
+                            parse_subtype(&mut sr, &mut info.types, &mut info.gc_types, tag)?;
                         }
                     } else {
-                        parse_subtype(&mut sr, &mut info.types, 0)?;
+                        parse_subtype(&mut sr, &mut info.types, &mut info.gc_types, 0)?;
                     }
                 }
             }
