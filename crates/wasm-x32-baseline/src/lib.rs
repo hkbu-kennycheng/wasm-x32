@@ -591,6 +591,9 @@ pub fn compile_function(
             Ok((0, 0))
         } else if matches!(bt, -1 | -2 | -3 | -4 | -22..=-13) {
             Ok((0, 1))
+        } else if bt == -28 || bt == -29 {
+            let _ht = r.read_i64_leb()?;
+            Ok((0, 1))
         } else if bt == -5 {
             Ok((0, 2))
         } else if bt >= 0 {
