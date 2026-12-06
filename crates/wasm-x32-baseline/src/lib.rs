@@ -2507,7 +2507,6 @@ pub fn compile_function(
                 stack_height = stack_height.saturating_sub(1);
                 a.cmp_rr64(Gpr::Rax, Gpr::Rcx);
                 a.setcc(Cond::E, Gpr::Rax);
-                a.movzx_r32_r8(Gpr::Rax, Gpr::Rax);
                 a.push(Gpr::Rax);
                 last_was_v128 = false;
             }
