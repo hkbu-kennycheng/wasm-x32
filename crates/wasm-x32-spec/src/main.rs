@@ -906,13 +906,11 @@ fn run_wast_file(path: &Path) -> FileStats {
                     }
                 }
             }
-            WastDirective::AssertExhaustion { exec, .. } => {
-                if let WastExecute::Invoke(invoke) = exec {
-                    if let Some(inst) = resolve_instance(&invoke, &mut current, &mut named) {
-                        if matches!(inst.invoke(invoke.name, &invoke.args), InvokeOutcome::Trap(_)) {
-                            stats.passed += 1;
-                            continue;
-                        }
+            WastDirective::AssertExhaustion { call, .. } => {
+                if let Some(inst) = resolve_instance(&call, &mut current, &mut named) {
+                    if matches!(inst.invoke(call.name, &call.args), InvokeOutcome::Trap(_)) {
+                        stats.passed += 1;
+                        continue;
                     }
                 }
                 stats.skipped += 1;
