@@ -1094,7 +1094,49 @@ pub unsafe fn invoke_jit_i64(
 // Runtime Helpers for memory.grow & Bulk Memory (memory.copy / fill / init / data.drop)
 // ---------------------------------------------------------------------------
 
-pub extern "C" fn wasm_x32_memory_grow(vmctx: *mut VMContext, delta_pages: u64) -> i64 {
+pub extern "C" fn wasm_x32_memory_size_n(vmctx: *mut VMContext, mem_idx: u32) -> u64 {
+    if vmctx.is_null() {
+        return 0;
+    }
+    let ctx = unsafe { &*vmctx };
+    if mem_idx == 0 {
+        return (ctx.mem0_len as u64) >> 16;
+    }
+    if ctx.memories_ptr == 0 {
+        return 0;
+    }
+    let mems = unsafe { &*(ctx.memories_ptr as *const Vec<LinearMemory>) };
+    mems.get(mem_idx as usize).map(|m| (m.len() as u64) >> 16).unwrap_or(0)
+}
+
+pub extern "C" fn wasm_x32_memory_base_len(
+    vmctx: *mut VMContext,
+    mem_idx: u32,
+    out_len: *mut usize,
+) -> usize {
+    if vmctx.is_null() || out_len.is_null() {
+        return 0;
+    }
+    let ctx = unsafe { &*vmctx };
+    if mem_idx == 0 {
+        unsafe { *out_len = ctx.mem0_len; }
+        return ctx.mem0_base;
+    }
+    if ctx.memories_ptr == 0 {
+        unsafe { *out_len = 0; }
+        return 0;
+    }
+    let mems = unsafe { &*(ctx.memories_ptr as *const Vec<LinearMemory>) };
+    if let Some(m) = mems.get(mem_idx as usize) {
+        unsafe { *out_len = m.len(); }
+        m.base_ptr() as usize
+    } else {
+        unsafe { *out_len = 0; }
+        0
+    }
+}
+
+pub extern "C" fn wasm_x32_memory_grow(vmctx: *mut VMContext, mem_idx: u32, delta_pages: u64) -> i64 {
     if vmctx.is_null() || delta_pages > 65536 {
         return -1;
     }
@@ -1102,49 +1144,78 @@ pub extern "C" fn wasm_x32_memory_grow(vmctx: *mut VMContext, delta_pages: u64) 
     if ctx.memories_ptr == 0 {
         return -1;
     }
-    let mem = unsafe { &mut *(ctx.memories_ptr as *mut LinearMemory) };
+    let mems = unsafe { &mut *(ctx.memories_ptr as *mut Vec<LinearMemory>) };
+    let Some(mem) = mems.get_mut(mem_idx as usize) else {
+        return -1;
+    };
     match mem.grow(delta_pages as u32) {
         Ok(old_pages) => {
-            ctx.mem0_base = mem.base_ptr() as usize;
-            ctx.mem0_len = mem.len();
+            if mem_idx == 0 {
+                ctx.mem0_base = mem.base_ptr() as usize;
+                ctx.mem0_len = mem.len();
+            }
             old_pages as i64
         }
         Err(_) => -1,
     }
 }
 
-pub extern "C" fn wasm_x32_memory_copy(vmctx: *mut VMContext, dst: u64, src: u64, len: u64) -> u32 {
+fn mem_base_len(ctx: &VMContext, mem_idx: u32) -> Option<(*mut u8, u64)> {
+    if mem_idx == 0 {
+        return Some((ctx.mem0_base as *mut u8, ctx.mem0_len as u64));
+    }
+    if ctx.memories_ptr == 0 {
+        return None;
+    }
+    let mems = unsafe { &*(ctx.memories_ptr as *const Vec<LinearMemory>) };
+    let m = mems.get(mem_idx as usize)?;
+    Some((m.base_ptr() as *mut u8, m.len() as u64))
+}
+
+pub extern "C" fn wasm_x32_memory_copy(
+    vmctx: *mut VMContext,
+    dst_mem: u32,
+    src_mem: u32,
+    dst: u64,
+    src: u64,
+    len: u64,
+) -> u32 {
     if vmctx.is_null() {
         return 0;
     }
     let ctx = unsafe { &*vmctx };
-    let mem_len = ctx.mem0_len as u64;
+    let Some((dst_base, dst_len)) = mem_base_len(ctx, dst_mem) else { return 0; };
+    let Some((src_base, src_len)) = mem_base_len(ctx, src_mem) else { return 0; };
     let Some(dst_end) = dst.checked_add(len) else { return 0; };
     let Some(src_end) = src.checked_add(len) else { return 0; };
-    if dst_end > mem_len || src_end > mem_len {
+    if dst_end > dst_len || src_end > src_len {
         return 0;
     }
     if len > 0 {
-        let base = ctx.mem0_base as *mut u8;
         unsafe {
-            core::ptr::copy(base.add(src as usize), base.add(dst as usize), len as usize);
+            core::ptr::copy(src_base.add(src as usize), dst_base.add(dst as usize), len as usize);
         }
     }
     1
 }
 
-pub extern "C" fn wasm_x32_memory_fill(vmctx: *mut VMContext, dst: u64, val: u32, len: u64) -> u32 {
+pub extern "C" fn wasm_x32_memory_fill(
+    vmctx: *mut VMContext,
+    mem_idx: u32,
+    dst: u64,
+    val: u32,
+    len: u64,
+) -> u32 {
     if vmctx.is_null() {
         return 0;
     }
     let ctx = unsafe { &*vmctx };
-    let mem_len = ctx.mem0_len as u64;
+    let Some((base, mem_len)) = mem_base_len(ctx, mem_idx) else { return 0; };
     let Some(dst_end) = dst.checked_add(len) else { return 0; };
     if dst_end > mem_len {
         return 0;
     }
     if len > 0 {
-        let base = ctx.mem0_base as *mut u8;
         unsafe {
             core::ptr::write_bytes(base.add(dst as usize), val as u8, len as usize);
         }
@@ -1155,6 +1226,7 @@ pub extern "C" fn wasm_x32_memory_fill(vmctx: *mut VMContext, dst: u64, val: u32
 pub extern "C" fn wasm_x32_memory_init(
     vmctx: *mut VMContext,
     seg_idx: u32,
+    mem_idx: u32,
     dst: u64,
     src: u32,
     len: u32,
@@ -1170,13 +1242,12 @@ pub extern "C" fn wasm_x32_memory_init(
     let Some(seg) = segs.get(seg_idx as usize) else {
         return 0;
     };
-    let mem_len = ctx.mem0_len as u64;
+    let Some((base, mem_len)) = mem_base_len(ctx, mem_idx) else { return 0; };
     let Some(dst_end) = dst.checked_add(len as u64) else { return 0; };
     if (src as u64) + (len as u64) > (seg.len() as u64) || dst_end > mem_len {
         return 0;
     }
     if len > 0 {
-        let base = ctx.mem0_base as *mut u8;
         unsafe {
             core::ptr::copy_nonoverlapping(
                 seg.as_ptr().add(src as usize),
