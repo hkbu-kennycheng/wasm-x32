@@ -239,17 +239,41 @@ impl SpecInstance {
             .map(|&(_, max)| max)
             .chain(module.tables.iter().map(|t| t.max))
             .collect();
-        let type_hashes: Vec<u64> = module
-            .types
-            .iter()
-            .enumerate()
-            .map(|(ti, ft)| {
-                match module.gc_types.get(ti) {
-                    Some(wasm_x32_frontend::GcTypeDef::Func) => ft.canonical_hash(),
-                    _ => 0,
+        let mut type_hashes: Vec<u64> = Vec::with_capacity(module.types.len());
+        for (ti, ft) in module.types.iter().enumerate() {
+            let h = match module.gc_types.get(ti) {
+                Some(wasm_x32_frontend::GcTypeDef::Func) => ft.canonical_hash(),
+                Some(wasm_x32_frontend::GcTypeDef::Struct(fields)) => {
+                    let mut h: u64 = 0x5354_5255_4354_0001 ^ ft.rec_group_tag;
+                    if let Some(sup) = module.type_supers.get(ti).copied().flatten() {
+                        h = h.wrapping_mul(0x100000001b3) ^ type_hashes.get(sup as usize).copied().unwrap_or(0);
+                    }
+                    for &f in fields {
+                        let tag: u64 = match f {
+                            wasm_x32_frontend::StorageType::I8 => 101,
+                            wasm_x32_frontend::StorageType::I16 => 102,
+                            wasm_x32_frontend::StorageType::Val(v) => v as u64 + 1,
+                        };
+                        h = (h ^ tag).wrapping_mul(0x100000001b3);
+                    }
+                    h | 1
                 }
-            })
-            .collect();
+                Some(wasm_x32_frontend::GcTypeDef::Array(elem)) => {
+                    let mut h: u64 = 0x4152_5241_5900_0001 ^ ft.rec_group_tag;
+                    if let Some(sup) = module.type_supers.get(ti).copied().flatten() {
+                        h = h.wrapping_mul(0x100000001b3) ^ type_hashes.get(sup as usize).copied().unwrap_or(0);
+                    }
+                    let tag: u64 = match elem {
+                        wasm_x32_frontend::StorageType::I8 => 101,
+                        wasm_x32_frontend::StorageType::I16 => 102,
+                        wasm_x32_frontend::StorageType::Val(v) => *v as u64 + 1,
+                    };
+                    ((h ^ tag).wrapping_mul(0x100000001b3)) | 1
+                }
+                None => 0,
+            };
+            type_hashes.push(h);
+        }
         let mut rt_tables = Box::new(RuntimeTables {
             tables: tables_vec,
             table_max,
