@@ -588,7 +588,7 @@ pub fn compile_function(
         let bt = r.read_i64_leb()?;
         if bt == -64 {
             Ok((0, 0))
-        } else if matches!(bt, -1 | -2 | -3 | -4 | -13..=-22) {
+        } else if matches!(bt, -1 | -2 | -3 | -4 | -22..=-13) {
             Ok((0, 1))
         } else if bt == -5 {
             Ok((0, 2))
