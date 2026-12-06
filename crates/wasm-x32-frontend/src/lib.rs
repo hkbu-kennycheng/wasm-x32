@@ -586,7 +586,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                 let count = sr.read_u32_leb()?;
                 info.types.reserve(count as usize);
                 for _ in 0..count {
-                    let peek = sr.data.get(sr.pos).copied().ok_or(DecodeError::UnexpectedEof)?;
+                    let peek = sr.bytes.get(sr.pos).copied().ok_or(DecodeError::UnexpectedEof)?;
                     if peek == 0x4E {
                         let _ = sr.read_u8()?;
                         let rec_n = sr.read_u32_leb()?;
