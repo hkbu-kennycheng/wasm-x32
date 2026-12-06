@@ -540,7 +540,7 @@ fn run_wast_file(path: &Path) -> FileStats {
             ("print_f64_f64", vec![ValType::F64, ValType::F64]),
         ];
         for (fname, params) in specs {
-            let h = FuncType { params, results: vec![] }.canonical_hash();
+            let h = FuncType { params, results: vec![], rec_group_tag: 0 }.canonical_hash();
             env.funcs.insert(("spectest".to_string(), fname.to_string()), (p, h));
         }
         env.globals.insert(("spectest".into(), "global_i32".into()), (ValType::I32, false, 666i64, 0));

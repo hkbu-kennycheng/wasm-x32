@@ -60,6 +60,7 @@ impl ValType {
 pub struct FuncType {
     pub params: Vec<ValType>,
     pub results: Vec<ValType>,
+    pub rec_group_tag: u64,
 }
 
 impl FuncType {
@@ -86,6 +87,11 @@ impl FuncType {
         mix(&mut h, 0xFF);
         for &r in &self.results {
             mix(&mut h, vt_tag(r));
+        }
+        if self.rec_group_tag != 0 {
+            for b in self.rec_group_tag.to_le_bytes() {
+                mix(&mut h, b);
+            }
         }
         h
     }
@@ -541,7 +547,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         _ => { let _ = ValType::from_byte(b)?; Ok(()) }
                     }
                 };
-                let parse_subtype = |sr: &mut Reader<'_>, types: &mut Vec<FuncType>| -> Result<(), DecodeError> {
+                let parse_subtype = |sr: &mut Reader<'_>, types: &mut Vec<FuncType>, rec_tag: u64| -> Result<(), DecodeError> {
                     let mut tag = sr.read_u8()?;
                     if tag == 0x50 || tag == 0x4F {
                         let n_supers = sr.read_u32_leb()?;
@@ -560,7 +566,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             for _ in 0..n_results {
                                 results.push(sr.read_val_type()?);
                             }
-                            types.push(FuncType { params, results });
+                            types.push(FuncType { params, results, rec_group_tag: rec_tag });
                             Ok(())
                         }
                         0x5F => {
@@ -570,14 +576,14 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                                 parse_storage_type(sr)?;
                                 let _mut = sr.read_u8()?;
                             }
-                            types.push(FuncType { params: Vec::new(), results: Vec::new() });
+                            types.push(FuncType { params: Vec::new(), results: Vec::new(), rec_group_tag: rec_tag });
                             Ok(())
                         }
                         0x5E => {
                             // array: fieldtype
                             parse_storage_type(sr)?;
                             let _mut = sr.read_u8()?;
-                            types.push(FuncType { params: Vec::new(), results: Vec::new() });
+                            types.push(FuncType { params: Vec::new(), results: Vec::new(), rec_group_tag: rec_tag });
                             Ok(())
                         }
                         other => Err(DecodeError::InvalidTypeTag(other)),
@@ -590,11 +596,16 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                     if peek == 0x4E {
                         let _ = sr.read_u8()?;
                         let rec_n = sr.read_u32_leb()?;
-                        for _ in 0..rec_n {
-                            parse_subtype(&mut sr, &mut info.types)?;
+                        for pos_in_rec in 0..rec_n {
+                            let tag = if rec_n > 1 {
+                                ((rec_n as u64) << 32) | (pos_in_rec as u64 + 1)
+                            } else {
+                                0
+                            };
+                            parse_subtype(&mut sr, &mut info.types, tag)?;
                         }
                     } else {
-                        parse_subtype(&mut sr, &mut info.types)?;
+                        parse_subtype(&mut sr, &mut info.types, 0)?;
                     }
                 }
             }
@@ -654,6 +665,9 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                 let count = sr.read_u32_leb()?;
                 for _ in 0..count {
                     let elem_type = sr.read_ref_type_byte()?;
+                    if elem_type == 0x40 {
+                        return Err(DecodeError::InvalidTypeTag(0x40));
+                    }
                     let (min, max) = sr.read_limits()?;
                     info.tables.push(TablePlan { min, max, elem_type });
                 }
