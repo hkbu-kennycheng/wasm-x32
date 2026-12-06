@@ -29,7 +29,7 @@ struct SpecInstance {
     compiled: HashMap<u32, Result<CompiledFunction, String>>,
     _func_refs: Vec<usize>,
     _tables: Box<RuntimeTables>,
-    _memory: Option<Box<LinearMemory>>,
+    _memories: Box<Vec<LinearMemory>>,
     _data_segs: Box<Vec<Vec<u8>>>,
     _globals: Vec<i64>,
     _simdutf: Box<SimdUtfHelperTable>,
@@ -43,9 +43,7 @@ impl SpecInstance {
         env: &RegisteredEnv,
     ) -> Result<Self, String> {
         let module = parse_module(&wasm).map_err(|e| format!("parse_module: {}", e))?;
-        if module.memories.len() > 1 {
-            return Err("unsupported multi-memory".into());
-        }
+
         let mut imported_func_ptrs: Vec<usize> = Vec::new();
         let mut imported_globals: Vec<(i64, i64)> = Vec::new();
         let mut imported_tables: Vec<(u32, Option<u32>)> = Vec::new();
@@ -115,11 +113,11 @@ impl SpecInstance {
                 _ => {}
             }
         }
-        let mut memory = if let Some(plan) = module.memories.first() {
-            Some(Box::new(LinearMemory::new(plan.min_pages, plan.max_pages)?))
-        } else {
-            None
-        };
+        let mut mems_vec: Vec<LinearMemory> = Vec::with_capacity(module.memories.len());
+        for plan in &module.memories {
+            mems_vec.push(LinearMemory::new(plan.min_pages, plan.max_pages)?);
+        }
+        let mut memories = Box::new(mems_vec);
         let mut data_segs_vec: Vec<Vec<u8>> = Vec::with_capacity(module.data_segments.len());
         for seg in &module.data_segments {
             let len = seg.data_len as usize;
@@ -130,17 +128,15 @@ impl SpecInstance {
             if seg.is_passive {
                 data_segs_vec.push(wasm[src..src + len].to_vec());
             } else {
-                if let Some(mem) = memory.as_mut() {
-                    if seg.offset > mem.len() as u64 || (seg.offset as usize).saturating_add(len) > mem.len() {
-                        return Err("active data segment out of bounds".into());
-                    }
-                    let start = seg.offset as usize;
-                    if false {
-                        return Err("active data segment out of bounds".into());
-                    }
-                    mem.as_mut_slice()[start..start + len]
-                        .copy_from_slice(&wasm[src..src + len]);
+                let Some(mem) = memories.get_mut(seg.mem_idx.0 as usize) else {
+                    return Err("active data segment out of bounds".into());
+                };
+                if seg.offset > mem.len() as u64 || (seg.offset as usize).saturating_add(len) > mem.len() {
+                    return Err("active data segment out of bounds".into());
                 }
+                let start = seg.offset as usize;
+                mem.as_mut_slice()[start..start + len]
+                    .copy_from_slice(&wasm[src..src + len]);
                 data_segs_vec.push(Vec::new());
             }
         }
@@ -230,9 +226,9 @@ impl SpecInstance {
             num_funcs: total_funcs,
         });
         let simdutf = Box::new(SimdUtfHelperTable::resolve());
-        let mut vmctx = VMContext::new(memory.as_deref(), globals_ptr, &*simdutf);
-        if let Some(ref mut mem) = memory {
-            vmctx.memories_ptr = (&mut **mem) as *mut LinearMemory as usize;
+        let mut vmctx = VMContext::new(memories.first(), globals_ptr, &*simdutf);
+        if !memories.is_empty() {
+            vmctx.memories_ptr = (&mut *memories) as *mut Vec<LinearMemory> as usize;
         }
         vmctx.host_helpers_ptr = (&mut *data_segs) as *mut Vec<Vec<u8>> as usize;
         vmctx.tables_ptr = (&mut *rt_tables) as *mut RuntimeTables as usize;
@@ -247,7 +243,7 @@ impl SpecInstance {
             compiled,
             _func_refs: func_refs,
             _tables: rt_tables,
-            _memory: memory,
+            _memories: memories,
             _data_segs: data_segs,
             _globals: globals,
             _simdutf: simdutf,
@@ -270,7 +266,7 @@ impl SpecInstance {
     }
 
     fn has_mutable_state(&self) -> bool {
-        self._memory.is_some() || self.module.globals.iter().any(|g| g.mutable) || !self.module.tables.is_empty()
+        !self._memories.is_empty() || self.module.globals.iter().any(|g| g.mutable) || !self.module.tables.is_empty()
     }
 
     fn all_callees_ready(&self, root: u32) -> bool {
@@ -292,13 +288,9 @@ impl SpecInstance {
                         stack.push(c);
                     }
                     for &th in &cf.indirect_type_hashes {
-                        for tbl in &self._tables.tables {
-                            for &tfi in tbl {
-                                if tfi != u32::MAX
-                                    && self._tables.func_type_hashes.get(tfi as usize).copied() == Some(th)
-                                {
-                                    stack.push(tfi);
-                                }
+                        for (tfi, &fh) in self._tables.func_type_hashes.iter().enumerate() {
+                            if fh == th {
+                                stack.push(tfi as u32);
                             }
                         }
                     }
