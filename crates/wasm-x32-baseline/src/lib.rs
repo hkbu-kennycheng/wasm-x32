@@ -22,7 +22,7 @@
 use wasm_x32_asm::{Assembler, Cond, Gpr, Label, TrapCode, Xmm};
 use wasm_x32_frontend::{FuncIdx, ImportKind, ModuleInfo, ValType};
 use wasm_x32_frontend::{GcTypeDef, StorageType};
-use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_base_len, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_memory_size_n, wasm_x32_elem_drop, wasm_x32_resolve_call_indirect, wasm_x32_table_copy, wasm_x32_table_fill, wasm_x32_table_get, wasm_x32_table_grow, wasm_x32_table_init, wasm_x32_table_set, wasm_x32_table_size, wasm_x32_struct_new, wasm_x32_struct_new_default, wasm_x32_struct_get, wasm_x32_struct_set, wasm_x32_array_new, wasm_x32_array_new_fixed, wasm_x32_array_get, wasm_x32_array_set, wasm_x32_array_len, wasm_x32_array_fill, wasm_x32_array_copy, wasm_x32_array_new_data, wasm_x32_array_new_elem, wasm_x32_array_init_data, wasm_x32_array_init_elem, wasm_x32_ref_test, ExecutableCode, VMContext};
+use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_base_len, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_memory_size_n, wasm_x32_elem_drop, wasm_x32_resolve_call_indirect, wasm_x32_table_copy, wasm_x32_table_fill, wasm_x32_table_get, wasm_x32_table_grow, wasm_x32_table_init, wasm_x32_table_set, wasm_x32_table_size, wasm_x32_struct_new, wasm_x32_struct_new_default, wasm_x32_struct_get, wasm_x32_struct_set, wasm_x32_array_new, wasm_x32_array_new_fixed, wasm_x32_array_get, wasm_x32_array_set, wasm_x32_array_len, wasm_x32_array_fill, wasm_x32_array_copy, wasm_x32_array_new_data, wasm_x32_array_new_elem, wasm_x32_array_init_data, wasm_x32_array_init_elem, wasm_x32_ref_test, wasm_x32_exn_push, wasm_x32_exn_pop_n, wasm_x32_exn_copy_payload, wasm_x32_exn_get_ref, wasm_x32_throw, wasm_x32_throw_ref, ExecutableCode, VMContext};
 use wasm_x32_simdutf::x32_simdutf_validate_utf8;
 
 mod simd;
@@ -415,6 +415,16 @@ struct ControlFrame {
     param_count: usize,
     result_count: usize,
     parent_unreachable: bool,
+    try_depth: usize,
+    is_try_table: bool,
+}
+
+struct ExnPadInfo {
+    pad_label: Label,
+    kind: u8,
+    tag_idx: u32,
+    target_frame: ControlFrame,
+    outer_try_depth: usize,
 }
 
 impl ControlFrame {
@@ -462,7 +472,7 @@ pub fn compile_function(
             0x7C => ValType::F64,
             0x7B => ValType::V128,
             0x70 | 0x72 => ValType::FuncRef,
-            0x6F | 0x6E | 0x6D | 0x6C | 0x6B | 0x6A | 0x71 | 0x73 => ValType::ExternRef,
+            0x6F | 0x6E | 0x6D | 0x6C | 0x6B | 0x6A | 0x69 | 0x71 | 0x73 => ValType::ExternRef,
             0x63 | 0x64 => {
                 let _ = r.read_i64_leb()?;
                 ValType::FuncRef
@@ -581,15 +591,21 @@ pub fn compile_function(
         param_count: 0,
         result_count: ftype.results.iter().map(|v| if *v == ValType::V128 { 2 } else { 1 }).sum(),
         parent_unreachable: false,
+        try_depth: 0,
+        is_try_table: false,
     }];
     let mut stack_height: usize = 0;
     let mut unreachable_code = false;
+    let mut try_depth: usize = 0;
+    let mut exn_pads: Vec<ExnPadInfo> = Vec::new();
 
     let parse_block_sig = |r: &mut BodyReader<'_>, module: &ModuleInfo| -> Result<(usize, usize), String> {
         let bt = r.read_i64_leb()?;
         if bt == -64 {
             Ok((0, 0))
         } else if matches!(bt, -1 | -2 | -3 | -4 | -22..=-13) {
+            Ok((0, 1))
+        } else if bt == -23 {
             Ok((0, 1))
         } else if bt == -28 || bt == -29 {
             let _ht = r.read_i64_leb()?;
@@ -609,7 +625,14 @@ pub fn compile_function(
         }
     };
 
-    let emit_unwind_and_jmp = |a: &mut Assembler, target_frame: &ControlFrame| {
+    let emit_unwind_and_jmp = |a: &mut Assembler, target_frame: &ControlFrame, cur_try_depth: usize| {
+        if cur_try_depth > target_frame.try_depth {
+            a.mov_ri32(Gpr::Rdi, (cur_try_depth - target_frame.try_depth) as i32);
+            a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+            a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+            a.call_external(wasm_x32_exn_pop_n as *const () as usize);
+            a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+        }
         let target_label = match target_frame.kind {
             BlockKind::Loop => target_frame.start_label,
             _ => target_frame.end_label,
@@ -776,6 +799,33 @@ pub fn compile_function(
                         param_count: pc,
                         result_count: rc,
                         parent_unreachable: true,
+                        try_depth,
+                        is_try_table: false,
+                    });
+                }
+                0x1F => {
+                    let (pc, rc) = parse_block_sig(&mut r, module)?;
+                    let n_clauses = r.read_u32_leb()?;
+                    for _ in 0..n_clauses {
+                        let kind = r.read_u8()?;
+                        match kind {
+                            0 | 1 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
+                            2 | 3 => { let _ = r.read_u32_leb()?; }
+                            other => return Err(format!("invalid try_table catch kind {}", other)),
+                        }
+                    }
+                    let s = a.create_label();
+                    let e = a.create_label();
+                    ctrl.push(ControlFrame {
+                        kind: BlockKind::Block,
+                        start_label: s,
+                        end_label: e,
+                        stack_height,
+                        param_count: pc,
+                        result_count: rc,
+                        parent_unreachable: true,
+                        try_depth,
+                        is_try_table: false,
                     });
                 }
                 0x05 => {
@@ -794,6 +844,14 @@ pub fn compile_function(
                 0x0B => {
                     if let Some(frame) = ctrl.pop() {
                         if !frame.parent_unreachable {
+                            if frame.is_try_table {
+                                a.mov_ri32(Gpr::Rdi, 1);
+                                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                                a.call_external(wasm_x32_exn_pop_n as *const () as usize);
+                                a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                                try_depth = try_depth.saturating_sub(1);
+                            }
                             if let BlockKind::If { else_label: Some(el) } = frame.kind {
                                 a.bind_label(el);
                             }
@@ -824,7 +882,8 @@ pub fn compile_function(
                 0x42 => { let _ = r.read_i64_leb()?; }
                 0x43 => { let _ = r.read_bytes(4)?; }
                 0x44 => { let _ = r.read_bytes(8)?; }
-                0x00 | 0x01 | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 => {}
+                0x00 | 0x01 | 0x0A | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 => {}
+                0x08 => { let _ = r.read_u32_leb()?; }
                 0xFB => {
                     let sub = r.read_u32_leb()?;
                     match sub {
@@ -889,6 +948,8 @@ pub fn compile_function(
                     param_count: pc,
                     result_count: rc,
                     parent_unreachable: false,
+                    try_depth,
+                    is_try_table: false,
                 });
             }
             0x03 => {
@@ -905,6 +966,8 @@ pub fn compile_function(
                     param_count: pc,
                     result_count: rc,
                     parent_unreachable: false,
+                    try_depth,
+                    is_try_table: false,
                 });
             }
             0x04 => {
@@ -928,6 +991,8 @@ pub fn compile_function(
                     param_count: pc,
                     result_count: rc,
                     parent_unreachable: false,
+                    try_depth,
+                    is_try_table: false,
                 });
             }
             0x05 => {
@@ -945,6 +1010,14 @@ pub fn compile_function(
             0x0B => {
                 // end
                 if let Some(frame) = ctrl.pop() {
+                    if frame.is_try_table {
+                        a.mov_ri32(Gpr::Rdi, 1);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_exn_pop_n as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        try_depth = try_depth.saturating_sub(1);
+                    }
                     if let BlockKind::If {
                         else_label: Some(el),
                     } = frame.kind
@@ -960,7 +1033,7 @@ pub fn compile_function(
                 let depth = r.read_u32_leb()? as usize;
                 let idx = ctrl.len().saturating_sub(1 + depth);
                 let target_frame = ctrl[idx];
-                emit_unwind_and_jmp(&mut a, &target_frame);
+                emit_unwind_and_jmp(&mut a, &target_frame, try_depth);
                 unreachable_code = true;
             }
             0x0D => {
@@ -973,10 +1046,111 @@ pub fn compile_function(
                 stack_height = stack_height.saturating_sub(1);
                 a.test_rr32(Gpr::Rdx, Gpr::Rdx);
                 a.jcc(Cond::E, skip_l);
-                emit_unwind_and_jmp(&mut a, &target_frame);
+                emit_unwind_and_jmp(&mut a, &target_frame, try_depth);
                 a.bind_label(skip_l);
             }
+            0x08 => {
+                // throw tag_idx
+                let tag_idx = r.read_u32_leb()?;
+                let n_words: usize = module.tag_type_of(tag_idx)
+                    .map(|ft| ft.params.iter().map(|v| if *v == ValType::V128 { 2 } else { 1 }).sum())
+                    .unwrap_or(0);
+                a.mov_rr64(Gpr::Rdx, Gpr::Rsp); // vals_ptr
+                a.mov_ri32(Gpr::Rcx, n_words as i32);
+                a.mov_ri32(Gpr::Rsi, tag_idx as i32);
+                a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                a.call_external(wasm_x32_throw as *const () as usize);
+                a.ud2(TrapCode::Unreachable);
+                stack_height = stack_height.saturating_sub(n_words);
+                unreachable_code = true;
+            }
+            0x0A => {
+                // throw_ref
+                a.pop(Gpr::Rdi);
+                stack_height = stack_height.saturating_sub(1);
+                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                a.call_external(wasm_x32_throw_ref as *const () as usize);
+                a.ud2(TrapCode::Unreachable);
+                unreachable_code = true;
+            }
+            0x1F => {
+                // try_table blocktype vec(catch) ... end
+                let (pc, rc) = parse_block_sig(&mut r, module)?;
+                let n_clauses = r.read_u32_leb()? as usize;
+                let mut clauses_meta: Vec<(u8, u32, Label)> = Vec::with_capacity(n_clauses);
+                for _ in 0..n_clauses {
+                    let kind = r.read_u8()?;
+                    let (tag_idx, label_idx) = match kind {
+                        0 | 1 => (r.read_u32_leb()?, r.read_u32_leb()? as usize),
+                        2 | 3 => (0u32, r.read_u32_leb()? as usize),
+                        other => return Err(format!("invalid try_table catch kind {}", other)),
+                    };
+                    let tidx = ctrl.len().saturating_sub(1 + label_idx);
+                    let target_frame = ctrl[tidx];
+                    let pad_label = a.create_label();
+                    exn_pads.push(ExnPadInfo {
+                        pad_label,
+                        kind,
+                        tag_idx,
+                        target_frame,
+                        outer_try_depth: try_depth,
+                    });
+                    clauses_meta.push((kind, tag_idx, pad_label));
+                }
+                if n_clauses > 0 {
+                    a.mov_rr64(Gpr::R11, Gpr::Rsp); // rsp_at_try
+                    a.push(Gpr::R11);
+                    a.push(Gpr::R15);
+                    a.push(Gpr::R14);
+                    a.push(Gpr::R13);
+                    a.push(Gpr::R12);
+                    a.push(Gpr::Rbp);
+                    a.mov_rm64(Gpr::Rax, Gpr::Rbp, -8);
+                    a.push(Gpr::Rax);
+                    a.mov_rr64(Gpr::Rcx, Gpr::Rsp); // saved_regs_ptr
+                    for &(kind, tag_idx, pad_label) in clauses_meta.iter().rev() {
+                        a.lea_label(Gpr::Rax, pad_label);
+                        a.push(Gpr::Rax);
+                        let meta: u64 = (kind as u64) | ((tag_idx as u64) << 32);
+                        a.mov_ri64(Gpr::Rax, meta);
+                        a.push(Gpr::Rax);
+                    }
+                    a.mov_rr64(Gpr::Rsi, Gpr::Rsp); // clauses_ptr
+                    a.mov_ri32(Gpr::Rdx, n_clauses as i32);
+                    a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                    a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                    a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                    a.call_external(wasm_x32_exn_push as *const () as usize);
+                    a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                    a.add_ri64(Gpr::Rsp, ((7 + n_clauses * 2) * 8) as i32);
+                    try_depth += 1;
+                }
+                let s = a.create_label();
+                let e = a.create_label();
+                a.bind_label(s);
+                ctrl.push(ControlFrame {
+                    kind: BlockKind::Block,
+                    start_label: s,
+                    end_label: e,
+                    stack_height: stack_height.saturating_sub(pc),
+                    param_count: pc,
+                    result_count: rc,
+                    parent_unreachable: false,
+                    try_depth,
+                    is_try_table: n_clauses > 0,
+                });
+            }
             0x0F => {
+                if try_depth > 0 && ftype.results.first() == Some(&ValType::V128) {
+                    a.mov_ri32(Gpr::Rdi, try_depth as i32);
+                    a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                    a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                    a.call_external(wasm_x32_exn_pop_n as *const () as usize);
+                    a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                }
                 if ftype.results.first() == Some(&ValType::V128) {
                     a.pop(Gpr::Rax);
                     a.pop(Gpr::Rdx);
@@ -987,7 +1161,7 @@ pub fn compile_function(
                     a.jmp(fn_end);
                 } else {
                     let fn_frame = ctrl[0];
-                    emit_unwind_and_jmp(&mut a, &fn_frame);
+                    emit_unwind_and_jmp(&mut a, &fn_frame, try_depth);
                 }
                 unreachable_code = true;
             }
@@ -1079,7 +1253,14 @@ pub fn compile_function(
                 }
             }
             0x12 => {
-                // return_call func_idx (tail-call proposal)
+                // return_call func_idx
+                if try_depth > 0 {
+                    a.mov_ri32(Gpr::Rdi, try_depth as i32);
+                    a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                    a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                    a.call_external(wasm_x32_exn_pop_n as *const () as usize);
+                    a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                } (tail-call proposal)
                 let target_fn = r.read_u32_leb()?;
                 let callee_ty = module
                     .func_type_of(FuncIdx(target_fn))
@@ -1128,7 +1309,7 @@ pub fn compile_function(
                         a.push(reg);
                     }
                     let fn_frame = ctrl[0];
-                    emit_unwind_and_jmp(&mut a, &fn_frame);
+                    emit_unwind_and_jmp(&mut a, &fn_frame, try_depth);
                 }
                 unreachable_code = true;
             }
@@ -1148,12 +1329,12 @@ pub fn compile_function(
                     a.jcc(Cond::Ne, next_chk);
                     let idx = ctrl.len().saturating_sub(1 + d);
                     let tf = ctrl[idx];
-                    emit_unwind_and_jmp(&mut a, &tf);
+                    emit_unwind_and_jmp(&mut a, &tf, try_depth);
                     a.bind_label(next_chk);
                 }
                 let def_idx = ctrl.len().saturating_sub(1 + default_depth);
                 let def_tf = ctrl[def_idx];
-                emit_unwind_and_jmp(&mut a, &def_tf);
+                emit_unwind_and_jmp(&mut a, &def_tf, try_depth);
                 unreachable_code = true;
             }
             0x11 => {
@@ -1209,7 +1390,14 @@ pub fn compile_function(
                 stack_height = stack_height.saturating_sub(n + 1) + callee_ty.results.len();
             }
             0x13 => {
-                // return_call_indirect type_idx table_idx (tail-call proposal)
+                // return_call_indirect type_idx table_idx
+                if try_depth > 0 {
+                    a.mov_ri32(Gpr::Rdi, try_depth as i32);
+                    a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                    a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                    a.call_external(wasm_x32_exn_pop_n as *const () as usize);
+                    a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                } (tail-call proposal)
                 let type_idx = r.read_u32_leb()?;
                 let table_idx = r.read_u32_leb()?;
                 let callee_ty = module
@@ -1264,12 +1452,19 @@ pub fn compile_function(
                         a.push(reg);
                     }
                     let fn_frame = ctrl[0];
-                    emit_unwind_and_jmp(&mut a, &fn_frame);
+                    emit_unwind_and_jmp(&mut a, &fn_frame, try_depth);
                 }
                 unreachable_code = true;
             }
             0x14 | 0x15 => {
                 // call_ref (0x14) / return_call_ref (0x15)
+                if op == 0x15 && try_depth > 0 {
+                    a.mov_ri32(Gpr::Rdi, try_depth as i32);
+                    a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                    a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                    a.call_external(wasm_x32_exn_pop_n as *const () as usize);
+                    a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                }
                 let type_idx = r.read_u32_leb()?;
                 let callee_ty = module
                     .types
@@ -1328,7 +1523,7 @@ pub fn compile_function(
                             a.push(reg);
                         }
                         let fn_frame = ctrl[0];
-                        emit_unwind_and_jmp(&mut a, &fn_frame);
+                        emit_unwind_and_jmp(&mut a, &fn_frame, try_depth);
                     }
                     unreachable_code = true;
                 } else {
@@ -2540,7 +2735,7 @@ pub fn compile_function(
                 a.pop(Gpr::Rax); // pop null
                 let idx = ctrl.len().saturating_sub(1 + depth);
                 let tf = ctrl[idx];
-                emit_unwind_and_jmp(&mut a, &tf);
+                emit_unwind_and_jmp(&mut a, &tf, try_depth);
                 a.bind_label(skip);
             }
             0xD6 => {
@@ -2552,7 +2747,7 @@ pub fn compile_function(
                 a.jcc(Cond::E, fall);
                 let idx = ctrl.len().saturating_sub(1 + depth);
                 let tf = ctrl[idx];
-                emit_unwind_and_jmp(&mut a, &tf);
+                emit_unwind_and_jmp(&mut a, &tf, try_depth);
                 a.bind_label(fall);
                 a.pop(Gpr::Rax); // pop null
                 stack_height = stack_height.saturating_sub(1);
@@ -3004,7 +3199,7 @@ pub fn compile_function(
                         }
                         let idx = ctrl.len().saturating_sub(1 + depth);
                         let tf = ctrl[idx];
-                        emit_unwind_and_jmp(&mut a, &tf);
+                        emit_unwind_and_jmp(&mut a, &tf, try_depth);
                         a.bind_label(skip);
                         last_was_v128 = false;
                     }
@@ -3338,6 +3533,46 @@ pub fn compile_function(
     if need_indirect_stub {
         a.bind_label(trap_indirect);
         a.ud2(TrapCode::Unreachable);
+    }
+    for pad in exn_pads {
+        a.bind_label(pad.pad_label);
+        let target_off = frame_size + (pad.target_frame.stack_height as i32) * 8;
+        a.mov_rr64(Gpr::Rsp, Gpr::Rbp);
+        if target_off > 0 {
+            a.sub_ri64(Gpr::Rsp, target_off);
+        }
+        if pad.outer_try_depth > pad.target_frame.try_depth {
+            a.mov_ri32(Gpr::Rdi, (pad.outer_try_depth - pad.target_frame.try_depth) as i32);
+            a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+            a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+            a.call_external(wasm_x32_exn_pop_n as *const () as usize);
+            a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+        }
+        if pad.kind == 0 || pad.kind == 1 {
+            let n_words: usize = module.tag_type_of(pad.tag_idx)
+                .map(|ft| ft.params.iter().map(|v| if *v == ValType::V128 { 2 } else { 1 }).sum())
+                .unwrap_or(0);
+            if n_words > 0 {
+                a.sub_ri64(Gpr::Rsp, (n_words * 8) as i32);
+                a.mov_rr64(Gpr::Rdi, Gpr::Rsp);
+                a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                a.call_external(wasm_x32_exn_copy_payload as *const () as usize);
+                a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+            }
+        }
+        if pad.kind == 1 || pad.kind == 3 {
+            a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+            a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+            a.call_external(wasm_x32_exn_get_ref as *const () as usize);
+            a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+            a.push(Gpr::Rax);
+        }
+        let target_label = match pad.target_frame.kind {
+            BlockKind::Loop => pad.target_frame.start_label,
+            _ => pad.target_frame.end_label,
+        };
+        a.jmp(target_label);
     }
 
     a.finalize();

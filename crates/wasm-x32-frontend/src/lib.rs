@@ -50,7 +50,7 @@ impl ValType {
             0x7C => Ok(Self::F64),
             0x7B => Ok(Self::V128),
             0x70 | 0x72 => Ok(Self::FuncRef),
-            0x6F | 0x6E | 0x6D | 0x6C | 0x6B | 0x6A | 0x71 | 0x73 => Ok(Self::ExternRef),
+            0x6F | 0x6E | 0x6D | 0x6C | 0x6B | 0x6A | 0x69 | 0x71 | 0x73 => Ok(Self::ExternRef),
             other => Err(DecodeError::InvalidValType(other)),
         }
     }
@@ -155,6 +155,7 @@ pub enum ImportKind {
     Memory(MemoryPlan),
     Global { val_type: ValType, mutable: bool },
     Table { min: u32, max: Option<u32> },
+    Tag(TypeIdx),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +171,7 @@ pub enum ExportKind {
     Table(TableIdx),
     Memory(MemIdx),
     Global(GlobalIdx),
+    Tag(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +211,8 @@ pub struct ModuleInfo {
     pub type_supers: Vec<Option<u32>>,
     pub imports: Vec<ImportDecl>,
     pub num_imported_funcs: u32,
+    pub num_imported_tags: u32,
+    pub tags: Vec<TypeIdx>,
     pub func_types: Vec<TypeIdx>,
     pub tables: Vec<TablePlan>,
     pub memories: Vec<MemoryPlan>,
@@ -254,6 +258,21 @@ impl ModuleInfo {
         }
         let local_i = global_idx.checked_sub(imp_i)? as usize;
         self.globals.get(local_i).map(|g| g.val_type)
+    }
+
+    pub fn tag_type_of(&self, tag_idx: u32) -> Option<&FuncType> {
+        let mut imp_t = 0u32;
+        for imp in &self.imports {
+            if let ImportKind::Tag(ti) = imp.kind {
+                if imp_t == tag_idx {
+                    return self.types.get(ti.0 as usize);
+                }
+                imp_t += 1;
+            }
+        }
+        let local_t = tag_idx.checked_sub(imp_t)? as usize;
+        let ti = self.tags.get(local_t)?;
+        self.types.get(ti.0 as usize)
     }
 
     pub fn func_type_of(&self, idx: FuncIdx) -> Option<&FuncType> {
@@ -532,6 +551,8 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
         type_supers: Vec::new(),
         imports: Vec::new(),
         num_imported_funcs: 0,
+        num_imported_tags: 0,
+        tags: Vec::new(),
         func_types: Vec::new(),
         tables: Vec::new(),
         memories: Vec::new(),
@@ -555,10 +576,10 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
         let sec_bytes = r.read_bytes(sec_len)?;
 
         if sec_id != 0 {
-            if sec_id <= last_section_id && sec_id != 12 {
+            if sec_id <= last_section_id && sec_id != 12 && sec_id != 13 {
                 return Err(DecodeError::SectionOrder);
             }
-            if sec_id != 12 {
+            if sec_id != 12 && sec_id != 13 {
                 last_section_id = sec_id;
             }
         }
@@ -682,6 +703,11 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             let val_type = sr.read_val_type()?;
                             let mutable = sr.read_u8()? != 0;
                             ImportKind::Global { val_type, mutable }
+                        }
+                        0x04 => {
+                            let _attr = sr.read_u8()?;
+                            info.num_imported_tags += 1;
+                            ImportKind::Tag(TypeIdx(sr.read_u32_leb()?))
                         }
                         other => return Err(DecodeError::InvalidImportKind(other)),
                     };
@@ -852,6 +878,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         0x01 => ExportKind::Table(TableIdx(idx)),
                         0x02 => ExportKind::Memory(MemIdx(idx)),
                         0x03 => ExportKind::Global(GlobalIdx(idx)),
+                        0x04 => ExportKind::Tag(idx),
                         other => return Err(DecodeError::InvalidExportKind(other)),
                     };
                     info.exports.push(ExportDecl { name, kind });
@@ -1015,6 +1042,15 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
             }
             12 => {
                 // DataCount section (accepted)
+            }
+            13 => {
+                // Tag section (Wasm 3.0 exception handling)
+                let count = sr.read_u32_leb()?;
+                info.tags.reserve(count as usize);
+                for _ in 0..count {
+                    let _attr = sr.read_u8()?;
+                    info.tags.push(TypeIdx(sr.read_u32_leb()?));
+                }
             }
             10 => {
                 // Code section: record zero-copy BodySpan slices into `wasm`

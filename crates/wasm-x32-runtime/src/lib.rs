@@ -1005,7 +1005,7 @@ extern "C" {
         jmp_buf: *mut TrapJumpBuf,
         out_res: *mut i64,
     ) -> i32;
-    fn trap_resume_trampoline();
+    fn trap_resume_trampoline(buf: *const TrapJumpBuf) -> !;
 }
 
 /// Execute a JIT-compiled Wasm function with an arbitrary slice of scalar `i64`-encoded arguments.
@@ -1021,6 +1021,7 @@ pub unsafe fn invoke_jit_args_raw(
     TLS_JMP_BUF.with(|p| p.set(&mut jmp_buf as *mut TrapJumpBuf));
     TLS_TRAP_CODE.with(|c| c.set(0));
     TLS_TRAP_ACTIVE.with(|a| a.set(true));
+    TLS_EXN_HANDLERS.with(|h| h.borrow_mut().clear());
 
     let trapped = enter_wasm_trampoline_args(
         entry_ptr,
@@ -1033,6 +1034,7 @@ pub unsafe fn invoke_jit_args_raw(
 
     TLS_TRAP_ACTIVE.with(|a| a.set(false));
     TLS_JMP_BUF.with(|p| p.set(core::ptr::null_mut()));
+    TLS_EXN_HANDLERS.with(|h| h.borrow_mut().clear());
 
     if trapped != 0 {
         let code = TLS_TRAP_CODE.with(|c| c.get());
@@ -1303,6 +1305,199 @@ pub struct RuntimeTables {
     pub gc_heap: Vec<GcObject>,
     pub type_supers: Vec<Option<u32>>,
     pub func_type_indices: Vec<u32>,
+    pub tag_ids: Vec<u64>,
+}
+
+pub const EXN_REF_TAG: u64 = 0x1000_0000_0000_0000;
+
+#[derive(Clone)]
+struct WasmExn {
+    tag_id: u64,
+    payload: Vec<i64>,
+}
+
+#[derive(Clone, Copy)]
+struct ExnClause {
+    kind: u8,
+    tag_id: u64,
+    pad_rip: u64,
+}
+
+struct ExnHandlerFrame {
+    saved_regs: [u64; 7], // rbx, rbp, r12, r13, r14, r15, rsp
+    clauses: Vec<ExnClause>,
+}
+
+thread_local! {
+    static TLS_EXN_HANDLERS: core::cell::RefCell<Vec<ExnHandlerFrame>> = const { core::cell::RefCell::new(Vec::new()) };
+    static TLS_EXN_HEAP: core::cell::RefCell<Vec<WasmExn>> = const { core::cell::RefCell::new(Vec::new()) };
+    static TLS_CAUGHT_EXN: core::cell::Cell<i64> = const { core::cell::Cell::new(-1) };
+}
+
+pub extern "C" fn wasm_x32_exn_push(
+    vmctx: *mut VMContext,
+    clauses_ptr: *const u64,
+    n_clauses: u32,
+    saved_regs_ptr: *const u64,
+) {
+    if saved_regs_ptr.is_null() {
+        return;
+    }
+    let mut saved_regs = [0u64; 7];
+    unsafe {
+        for i in 0..7 {
+            saved_regs[i] = *saved_regs_ptr.add(i);
+        }
+    }
+    let tag_ids: &[u64] = if !vmctx.is_null() {
+        let ctx = unsafe { &*vmctx };
+        if ctx.tables_ptr != 0 {
+            let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
+            &rt.tag_ids
+        } else {
+            &[]
+        }
+    } else {
+        &[]
+    };
+    let mut clauses = Vec::with_capacity(n_clauses as usize);
+    if n_clauses > 0 && !clauses_ptr.is_null() {
+        for i in 0..(n_clauses as usize) {
+            let meta = unsafe { *clauses_ptr.add(i * 2) };
+            let pad_rip = unsafe { *clauses_ptr.add(i * 2 + 1) };
+            let kind = (meta & 0xFF) as u8;
+            let tag_idx = (meta >> 32) as usize;
+            let tag_id = if kind == 0 || kind == 1 {
+                tag_ids.get(tag_idx).copied().unwrap_or(u64::MAX)
+            } else {
+                0
+            };
+            clauses.push(ExnClause { kind, tag_id, pad_rip });
+        }
+    }
+    TLS_EXN_HANDLERS.with(|h| {
+        h.borrow_mut().push(ExnHandlerFrame { saved_regs, clauses });
+    });
+}
+
+pub extern "C" fn wasm_x32_exn_pop_n(n: u32) {
+    TLS_EXN_HANDLERS.with(|h| {
+        let mut v = h.borrow_mut();
+        let new_len = v.len().saturating_sub(n as usize);
+        v.truncate(new_len);
+    });
+}
+
+pub extern "C" fn wasm_x32_exn_get_ref() -> i64 {
+    TLS_CAUGHT_EXN.with(|c| c.get())
+}
+
+pub extern "C" fn wasm_x32_exn_copy_payload(dst_ptr: *mut i64) {
+    if dst_ptr.is_null() {
+        return;
+    }
+    let exnref = TLS_CAUGHT_EXN.with(|c| c.get());
+    let u = exnref as u64;
+    if (u & EXN_REF_TAG) == 0 {
+        return;
+    }
+    let idx = ((u & !EXN_REF_TAG) as usize).saturating_sub(1);
+    TLS_EXN_HEAP.with(|heap| {
+        let h = heap.borrow();
+        if let Some(exn) = h.get(idx) {
+            for (i, &w) in exn.payload.iter().enumerate() {
+                unsafe { *dst_ptr.add(i) = w; }
+            }
+        }
+    });
+}
+
+fn dispatch_exn(exnref: i64, tag_id: u64) -> ! {
+    let matched = TLS_EXN_HANDLERS.with(|h| {
+        let mut stack = h.borrow_mut();
+        for fi in (0..stack.len()).rev() {
+            for &c in &stack[fi].clauses {
+                if c.kind == 2 || c.kind == 3 || ((c.kind == 0 || c.kind == 1) && c.tag_id == tag_id) {
+                    let regs = stack[fi].saved_regs;
+                    stack.truncate(fi);
+                    return Some((regs, c.pad_rip));
+                }
+            }
+        }
+        stack.clear();
+        None
+    });
+
+    if let Some((regs, pad_rip)) = matched {
+        TLS_CAUGHT_EXN.with(|c| c.set(exnref));
+        let buf = TrapJumpBuf {
+            rbx: regs[0],
+            rbp: regs[1],
+            r12: regs[2],
+            r13: regs[3],
+            r14: regs[4],
+            r15: regs[5],
+            rsp: regs[6],
+            rip: pad_rip,
+        };
+        unsafe { trap_resume_trampoline(&buf as *const TrapJumpBuf) }
+    }
+
+    TLS_TRAP_CODE.with(|c| c.set(TrapCode::UncaughtException as u8));
+    let jbuf = TLS_JMP_BUF.with(|p| p.get());
+    if !jbuf.is_null() {
+        unsafe { trap_resume_trampoline(jbuf) }
+    }
+    std::process::abort();
+}
+
+pub extern "C" fn wasm_x32_throw(
+    vmctx: *mut VMContext,
+    tag_idx: u32,
+    vals_ptr: *const i64,
+    n_words: u32,
+) -> ! {
+    let tag_id = if !vmctx.is_null() {
+        let ctx = unsafe { &*vmctx };
+        if ctx.tables_ptr != 0 {
+            let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
+            rt.tag_ids.get(tag_idx as usize).copied().unwrap_or(u64::MAX)
+        } else {
+            u64::MAX
+        }
+    } else {
+        u64::MAX
+    };
+    let mut payload = Vec::with_capacity(n_words as usize);
+    if n_words > 0 && !vals_ptr.is_null() {
+        for i in 0..(n_words as usize) {
+            payload.push(unsafe { *vals_ptr.add(i) });
+        }
+    }
+    let exnref = TLS_EXN_HEAP.with(|heap| {
+        let mut h = heap.borrow_mut();
+        h.push(WasmExn { tag_id, payload });
+        (EXN_REF_TAG | (h.len() as u64)) as i64
+    });
+    dispatch_exn(exnref, tag_id)
+}
+
+pub extern "C" fn wasm_x32_throw_ref(exnref: i64) -> ! {
+    let u = exnref as u64;
+    if exnref == -1i64 || (u & EXN_REF_TAG) == 0 {
+        TLS_EXN_HANDLERS.with(|h| h.borrow_mut().clear());
+        TLS_TRAP_CODE.with(|c| c.set(TrapCode::IndirectCallNull as u8));
+        let jbuf = TLS_JMP_BUF.with(|p| p.get());
+        if !jbuf.is_null() {
+            unsafe { trap_resume_trampoline(jbuf) }
+        }
+        std::process::abort();
+    }
+    let idx = ((u & !EXN_REF_TAG) as usize).saturating_sub(1);
+    let tag_id = TLS_EXN_HEAP.with(|heap| {
+        heap.borrow().get(idx).map(|e| e.tag_id).unwrap_or(u64::MAX)
+    });
+    dispatch_exn(exnref, tag_id)
 }
 
 fn is_subtype(supers: &[Option<u32>], hashes: &[u64], mut actual: u32, target: u32) -> bool {

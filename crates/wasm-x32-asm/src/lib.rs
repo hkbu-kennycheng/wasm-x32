@@ -16,6 +16,7 @@ pub enum TrapCode {
     StackOverflow = 5,
     IndirectCallNull = 6,
     IndirectCallTypeMismatch = 7,
+    UncaughtException = 8,
 }
 
 impl TrapCode {
@@ -28,6 +29,7 @@ impl TrapCode {
             5 => Some(Self::StackOverflow),
             6 => Some(Self::IndirectCallNull),
             7 => Some(Self::IndirectCallTypeMismatch),
+            8 => Some(Self::UncaughtException),
             _ => None,
         }
     }
@@ -757,6 +759,18 @@ impl Assembler {
     /// Direct 5-byte `call rel32` to a local label.
     pub fn call_label(&mut self, label: Label) {
         self.emit_u8(0xE8);
+        self.fixups.push(Fixup {
+            patch_offset: self.code.len(),
+            label,
+        });
+        self.emit_i32(0);
+    }
+
+    /// `lea dst, [rip + label]` (64-bit address of local label).
+    pub fn lea_label(&mut self, dst: Gpr, label: Label) {
+        self.emit_rex(true, dst.is_hi(), false, false);
+        self.emit_u8(0x8D);
+        self.emit_u8(0x05 | (dst.low3() << 3));
         self.fixups.push(Fixup {
             patch_offset: self.code.len(),
             label,

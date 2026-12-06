@@ -13,12 +13,24 @@ use wast::core::{NanPattern, V128Pattern, WastArgCore, WastRetCore};
 use wast::parser::{self, ParseBuffer};
 use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet, Wat};
 
+static NEXT_TAG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn tag_type_hash(module: &ModuleInfo, ti: u32) -> u64 {
+    let base = module.types.get(ti as usize).map(|ft| ft.canonical_hash()).unwrap_or(0);
+    if module.type_supers.get(ti as usize).copied().flatten().is_some() {
+        base ^ 0x9E37_79B9_7F4A_7C15
+    } else {
+        base
+    }
+}
+
 #[derive(Default)]
 struct RegisteredEnv {
     funcs: HashMap<(String, String), (usize, u64)>,
     globals: HashMap<(String, String), (ValType, bool, i64, i64)>,
     memories: HashMap<(String, String), (u32, Option<u32>)>,
     tables: HashMap<(String, String), (u32, Option<u32>)>,
+    tags: HashMap<(String, String), (u64, u64)>,
 }
 
 struct SpecInstance {
@@ -47,6 +59,7 @@ impl SpecInstance {
         let mut imported_func_ptrs: Vec<usize> = Vec::new();
         let mut imported_globals: Vec<(i64, i64)> = Vec::new();
         let mut imported_tables: Vec<(u32, Option<u32>)> = Vec::new();
+        let mut tag_ids: Vec<u64> = Vec::new();
         let mut imported_mems: Vec<(u32, Option<u32>)> = Vec::new();
         for imp in &module.imports {
             let key = (module.name(imp.module).to_string(), module.name(imp.field).to_string());
@@ -100,7 +113,20 @@ impl SpecInstance {
                     }
                     imported_tables.push((emin, emax));
                 }
+                ImportKind::Tag(ti) => {
+                    let Some(&(exp_tag_id, exp_hash)) = env.tags.get(&key) else {
+                        return Err(format!("unresolved tag import {:?}.{:?}", key.0, key.1));
+                    };
+                    let req_hash = tag_type_hash(&module, ti.0);
+                    if exp_hash != req_hash {
+                        return Err("incompatible import type".into());
+                    }
+                    tag_ids.push(exp_tag_id);
+                }
             }
+        }
+        for _ in &module.tags {
+            tag_ids.push(NEXT_TAG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         }
         let mut exports = HashMap::new();
         let mut global_exports = HashMap::new();
@@ -335,6 +361,7 @@ impl SpecInstance {
             gc_heap,
             type_supers: module.type_supers.clone(),
             func_type_indices,
+            tag_ids,
         });
         let simdutf = Box::new(SimdUtfHelperTable::resolve());
         let mut vmctx = VMContext::new(memories.first(), globals_ptr, &*simdutf);
@@ -736,6 +763,28 @@ fn run_wast_file(path: &Path) -> FileStats {
                                         env.tables.insert((name.to_string(), kept.module.name(exp.name).to_string()), (t.min, t.max));
                                     }
                                 }
+                                ExportKind::Tag(tag_idx) => {
+                                    if let Some(&tid) = kept._tables.tag_ids.get(tag_idx as usize) {
+                                        let mut th = 0u64;
+                                        let mut imp_t = 0u32;
+                                        let mut found_ti = None;
+                                        for imp in &kept.module.imports {
+                                            if let ImportKind::Tag(ti) = imp.kind {
+                                                if imp_t == tag_idx { found_ti = Some(ti.0); break; }
+                                                imp_t += 1;
+                                            }
+                                        }
+                                        if found_ti.is_none() {
+                                            if let Some(li) = tag_idx.checked_sub(imp_t) {
+                                                found_ti = kept.module.tags.get(li as usize).map(|t| t.0);
+                                            }
+                                        }
+                                        if let Some(ti) = found_ti {
+                                            th = tag_type_hash(&kept.module, ti);
+                                        }
+                                        env.tags.insert((name.to_string(), kept.module.name(exp.name).to_string()), (tid, th));
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -1022,6 +1071,62 @@ fn run_wast_file(path: &Path) -> FileStats {
                     }
                 }
                 stats.skipped += 1;
+            }
+            WastDirective::AssertException { span, exec } => {
+                let WastExecute::Invoke(invoke) = exec else {
+                    stats.skipped += 1;
+                    continue;
+                };
+                let Some(inst) = resolve_instance(&invoke, &mut current, &mut named) else {
+                    stats.skipped += 1;
+                    continue;
+                };
+                match inst.invoke(invoke.name, &invoke.args) {
+                    InvokeOutcome::Skipped => {
+                        if inst.has_mutable_state() {
+                            inst.tainted = true;
+                        }
+                        stats.skipped += 1;
+                    }
+                    InvokeOutcome::Trap(wasm_x32_runtime::TrapCode::UncaughtException) => {
+                        stats.passed += 1;
+                    }
+                    InvokeOutcome::Trap(other) => {
+                        let (line, _) = span.linecol_in(&src);
+                        stats.failed += 1;
+                        if stats.failures.len() < 10 {
+                            stats.failures.push(format!(
+                                "line {}: invoke "{}" expected exception, got trap {:?}",
+                                line + 1,
+                                invoke.name,
+                                other
+                            ));
+                        }
+                    }
+                    InvokeOutcome::Ok(val, _) => {
+                        let (line, _) = span.linecol_in(&src);
+                        stats.failed += 1;
+                        if stats.failures.len() < 10 {
+                            stats.failures.push(format!(
+                                "line {}: invoke "{}" expected exception, got value {}",
+                                line + 1,
+                                invoke.name,
+                                val
+                            ));
+                        }
+                    }
+                    InvokeOutcome::OkV128(_) | InvokeOutcome::OkMulti(_) => {
+                        let (line, _) = span.linecol_in(&src);
+                        stats.failed += 1;
+                        if stats.failures.len() < 10 {
+                            stats.failures.push(format!(
+                                "line {}: invoke "{}" expected exception, got value",
+                                line + 1,
+                                invoke.name
+                            ));
+                        }
+                    }
+                }
             }
             WastDirective::AssertUnlinkable { mut module, .. } => {
                 if let Ok(bytes) = module.encode() {
