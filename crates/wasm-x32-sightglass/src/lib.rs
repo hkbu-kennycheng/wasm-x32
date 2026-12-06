@@ -320,7 +320,7 @@ pub unsafe extern "C" fn wasm_bench_instantiate(state: *const c_void) -> i32 {
         }
     }
 
-    let mut globals: Vec<i64> = module.globals.iter().map(|g| g.init_i64).collect();
+    let mut globals: Vec<i64> = module.globals.iter().flat_map(|g| [g.init_i64, g.init_hi64]).collect();
     let globals_ptr = if globals.is_empty() {
         core::ptr::null_mut()
     } else {

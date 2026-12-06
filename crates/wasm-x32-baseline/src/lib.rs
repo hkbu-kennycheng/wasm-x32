@@ -578,7 +578,7 @@ pub fn compile_function(
         end_label: fn_end,
         stack_height: 0,
         param_count: 0,
-        result_count: ftype.results.len(),
+        result_count: ftype.results.iter().map(|v| if *v == ValType::V128 { 2 } else { 1 }).sum(),
         parent_unreachable: false,
     }];
     let mut stack_height: usize = 0;
@@ -590,17 +590,16 @@ pub fn compile_function(
             Ok((0, 0))
         } else if matches!(bt, -1 | -2 | -3 | -4 | -16 | -17) {
             Ok((0, 1))
+        } else if bt == -5 {
+            Ok((0, 2))
         } else if bt >= 0 {
             let t = module
                 .types
                 .get(bt as usize)
                 .ok_or_else(|| format!("invalid block type index {}", bt))?;
-            if t.params.iter().any(|v| matches!(v, ValType::V128))
-                || t.results.iter().any(|v| matches!(v, ValType::V128))
-            {
-                return Err("v128 multi-value block type not supported".into());
-            }
-            Ok((t.params.len(), t.results.len()))
+            let pc: usize = t.params.iter().map(|v| if *v == ValType::V128 { 2 } else { 1 }).sum();
+            let rc: usize = t.results.iter().map(|v| if *v == ValType::V128 { 2 } else { 1 }).sum();
+            Ok((pc, rc))
         } else {
             Err(format!("unsupported block type {}", bt))
         }
@@ -1330,28 +1329,49 @@ pub fn compile_function(
                 }
             }
             0x23 => {
-                // global.get
+                // global.get (stride 16 bytes per global to support v128 + scalar + imported globals)
                 let idx = r.read_u32_leb()?;
-                if idx as usize >= module.globals.len() { return Err("global index out of bounds".into()); }
+                let vt = module.global_type_of(idx).ok_or("global index out of bounds")?;
                 #[cfg(target_pointer_width = "32")]
                 a.mov_rm32(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
                 #[cfg(target_pointer_width = "64")]
                 a.mov_rm64(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
-                a.mov_rm64(Gpr::Rax, Gpr::R11, (idx * 8) as i32);
-                a.push(Gpr::Rax);
-                stack_height += 1;
+                if vt == ValType::V128 {
+                    a.mov_rm64(Gpr::Rdx, Gpr::R11, (idx * 16 + 8) as i32);
+                    a.mov_rm64(Gpr::Rax, Gpr::R11, (idx * 16) as i32);
+                    a.push(Gpr::Rdx);
+                    a.push(Gpr::Rax);
+                    stack_height += 2;
+                    prev_was_v128 = last_was_v128;
+                    last_was_v128 = true;
+                } else {
+                    a.mov_rm64(Gpr::Rax, Gpr::R11, (idx * 16) as i32);
+                    a.push(Gpr::Rax);
+                    stack_height += 1;
+                    prev_was_v128 = last_was_v128;
+                    last_was_v128 = false;
+                }
             }
             0x24 => {
-                // global.set
+                // global.set (stride 16 bytes)
                 let idx = r.read_u32_leb()?;
-                if idx as usize >= module.globals.len() { return Err("global index out of bounds".into()); }
-                a.pop(Gpr::Rax);
-                stack_height = stack_height.saturating_sub(1);
+                let vt = module.global_type_of(idx).ok_or("global index out of bounds")?;
                 #[cfg(target_pointer_width = "32")]
                 a.mov_rm32(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
                 #[cfg(target_pointer_width = "64")]
                 a.mov_rm64(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
-                a.mov_mr64(Gpr::R11, (idx * 8) as i32, Gpr::Rax);
+                if vt == ValType::V128 {
+                    a.pop(Gpr::Rax);
+                    a.pop(Gpr::Rdx);
+                    stack_height = stack_height.saturating_sub(2);
+                    a.mov_mr64(Gpr::R11, (idx * 16) as i32, Gpr::Rax);
+                    a.mov_mr64(Gpr::R11, (idx * 16 + 8) as i32, Gpr::Rdx);
+                    last_was_v128 = prev_was_v128;
+                } else {
+                    a.pop(Gpr::Rax);
+                    stack_height = stack_height.saturating_sub(1);
+                    a.mov_mr64(Gpr::R11, (idx * 16) as i32, Gpr::Rax);
+                }
             }
             0x25 => {
                 // table.get table_idx

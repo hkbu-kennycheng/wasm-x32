@@ -112,6 +112,8 @@ pub struct GlobalDecl {
     pub val_type: ValType,
     pub mutable: bool,
     pub init_i64: i64,
+    pub init_hi64: i64,
+    pub init_global_ref: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +205,20 @@ impl ModuleInfo {
             }
         }
         None
+    }
+
+    pub fn global_type_of(&self, global_idx: u32) -> Option<ValType> {
+        let mut imp_i = 0u32;
+        for imp in &self.imports {
+            if let ImportKind::Global { val_type, .. } = imp.kind {
+                if imp_i == global_idx {
+                    return Some(val_type);
+                }
+                imp_i += 1;
+            }
+        }
+        let local_i = global_idx.checked_sub(imp_i)? as usize;
+        self.globals.get(local_i).map(|g| g.val_type)
     }
 
     pub fn func_type_of(&self, idx: FuncIdx) -> Option<&FuncType> {
@@ -626,6 +642,8 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                     let val_type = sr.read_val_type()?;
                     let mutable = sr.read_u8()? != 0;
                     let init_op = sr.read_u8()?;
+                    let mut init_hi64 = 0i64;
+                    let mut init_global_ref = None;
                     let init_i64 = match init_op {
                         0x41 => sr.read_i64_leb()?,
                         0x42 => sr.read_i64_leb()?,
@@ -633,6 +651,21 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         0x44 => i64::from_le_bytes(sr.read_bytes(8)?.try_into().unwrap()),
                         0xD0 => { let _ = sr.read_i64_leb()?; -1i64 }
                         0xD2 => sr.read_u32_leb()? as i64,
+                        0x23 => {
+                            let gi = sr.read_u32_leb()?;
+                            init_global_ref = Some(gi);
+                            0
+                        }
+                        0xFD => {
+                            let sub = sr.read_u32_leb()?;
+                            if sub != 12 {
+                                return Err(DecodeError::InvalidTypeTag(0xFD));
+                            }
+                            let b = sr.read_bytes(16)?;
+                            let lo = i64::from_le_bytes(b[0..8].try_into().unwrap());
+                            init_hi64 = i64::from_le_bytes(b[8..16].try_into().unwrap());
+                            lo
+                        }
                         other => return Err(DecodeError::InvalidTypeTag(other)),
                     };
                     let end_op = sr.read_u8()?;
@@ -643,6 +676,8 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         val_type,
                         mutable,
                         init_i64,
+                        init_hi64,
+                        init_global_ref,
                     });
                 }
             }
