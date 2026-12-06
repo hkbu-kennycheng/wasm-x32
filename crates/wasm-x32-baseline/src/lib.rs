@@ -22,7 +22,7 @@
 use wasm_x32_asm::{Assembler, Cond, Gpr, Label, TrapCode, Xmm};
 use wasm_x32_frontend::{FuncIdx, ImportKind, ModuleInfo, ValType};
 use wasm_x32_frontend::{GcTypeDef, StorageType};
-use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_base_len, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_memory_size_n, wasm_x32_elem_drop, wasm_x32_resolve_call_indirect, wasm_x32_table_copy, wasm_x32_table_fill, wasm_x32_table_get, wasm_x32_table_grow, wasm_x32_table_init, wasm_x32_table_set, wasm_x32_table_size, wasm_x32_struct_new, wasm_x32_struct_new_default, wasm_x32_struct_get, wasm_x32_struct_set, wasm_x32_array_new, wasm_x32_array_new_fixed, wasm_x32_array_get, wasm_x32_array_set, wasm_x32_array_len, wasm_x32_array_fill, wasm_x32_array_copy, wasm_x32_ref_test, ExecutableCode, VMContext};
+use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_base_len, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_memory_size_n, wasm_x32_elem_drop, wasm_x32_resolve_call_indirect, wasm_x32_table_copy, wasm_x32_table_fill, wasm_x32_table_get, wasm_x32_table_grow, wasm_x32_table_init, wasm_x32_table_set, wasm_x32_table_size, wasm_x32_struct_new, wasm_x32_struct_new_default, wasm_x32_struct_get, wasm_x32_struct_set, wasm_x32_array_new, wasm_x32_array_new_fixed, wasm_x32_array_get, wasm_x32_array_set, wasm_x32_array_len, wasm_x32_array_fill, wasm_x32_array_copy, wasm_x32_array_new_data, wasm_x32_array_new_elem, wasm_x32_array_init_data, wasm_x32_array_init_elem, wasm_x32_ref_test, ExecutableCode, VMContext};
 use wasm_x32_simdutf::x32_simdutf_validate_utf8;
 
 mod simd;
@@ -826,7 +826,7 @@ pub fn compile_function(
                     let sub = r.read_u32_leb()?;
                     match sub {
                         0 | 1 | 6 | 7 | 11 | 12 | 13 | 14 | 16 => { let _ = r.read_u32_leb()?; }
-                        2 | 3 | 4 | 5 | 8 | 17 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
+                        2 | 3 | 4 | 5 | 8 | 9 | 10 | 17 | 18 | 19 => { let _ = r.read_u32_leb()?; let _ = r.read_u32_leb()?; }
                         15 | 26..=30 => {}
                         20..=23 => { let _ = r.read_i64_leb()?; }
                         24 | 25 => {
@@ -2733,6 +2733,56 @@ pub fn compile_function(
                         stack_height = stack_height.saturating_sub(len) + 1;
                         last_was_v128 = false;
                     }
+                    9 => {
+                        // array.new_data type_idx data_idx: (src_off, len) -> arrayref
+                        let type_idx = r.read_u32_leb()?;
+                        let data_idx = r.read_u32_leb()?;
+                        let elem_bytes: i32 = match module.gc_types.get(type_idx as usize) {
+                            Some(GcTypeDef::Array(StorageType::I8)) => 1,
+                            Some(GcTypeDef::Array(StorageType::I16)) => 2,
+                            Some(GcTypeDef::Array(StorageType::Val(ValType::I32 | ValType::F32))) => 4,
+                            Some(GcTypeDef::Array(StorageType::Val(ValType::I64 | ValType::F64))) => 8,
+                            _ => return Err(format!("invalid array.new_data type {}", type_idx)),
+                        };
+                        a.pop(Gpr::R9); // len
+                        a.pop(Gpr::R8); // src_off
+                        stack_height = stack_height.saturating_sub(1);
+                        a.mov_ri32(Gpr::Rcx, elem_bytes);
+                        a.mov_ri32(Gpr::Rdx, data_idx as i32);
+                        a.mov_ri32(Gpr::Rsi, type_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_array_new_data as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        // cmp rax, -1; je trap_oob
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xF8); a.emit_u8(0xFF);
+                        a.jcc(Cond::E, trap_oob);
+                        need_oob_stub = true;
+                        a.push(Gpr::Rax);
+                        last_was_v128 = false;
+                    }
+                    10 => {
+                        // array.new_elem type_idx elem_idx: (src_off, len) -> arrayref
+                        let type_idx = r.read_u32_leb()?;
+                        let elem_idx = r.read_u32_leb()?;
+                        a.pop(Gpr::R8);  // len
+                        a.pop(Gpr::Rcx); // src_off
+                        stack_height = stack_height.saturating_sub(1);
+                        a.mov_ri32(Gpr::Rdx, elem_idx as i32);
+                        a.mov_ri32(Gpr::Rsi, type_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_array_new_elem as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        // cmp rax, -1; je trap_oob
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xF8); a.emit_u8(0xFF);
+                        a.jcc(Cond::E, trap_oob);
+                        need_oob_stub = true;
+                        a.push(Gpr::Rax);
+                        last_was_v128 = false;
+                    }
                     11 | 12 | 13 => {
                         // array.get (11), array.get_s (12), array.get_u (13)
                         let type_idx = r.read_u32_leb()?;
@@ -2827,6 +2877,54 @@ pub fn compile_function(
                         a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
                         a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
                         a.call_external(wasm_x32_array_copy as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_oob);
+                        need_oob_stub = true;
+                        last_was_v128 = false;
+                    }
+                    18 => {
+                        // array.init_data type_idx data_idx: (dst_ref, dst_idx, src_off, len)
+                        let type_idx = r.read_u32_leb()?;
+                        let data_idx = r.read_u32_leb()?;
+                        let elem_bytes: u64 = match module.gc_types.get(type_idx as usize) {
+                            Some(GcTypeDef::Array(StorageType::I8)) => 1,
+                            Some(GcTypeDef::Array(StorageType::I16)) => 2,
+                            Some(GcTypeDef::Array(StorageType::Val(ValType::I32 | ValType::F32))) => 4,
+                            Some(GcTypeDef::Array(StorageType::Val(ValType::I64 | ValType::F64))) => 8,
+                            _ => return Err(format!("invalid array.init_data type {}", type_idx)),
+                        };
+                        a.pop(Gpr::R9);  // len
+                        a.pop(Gpr::R8);  // src_off
+                        a.pop(Gpr::Rdx); // dst_idx
+                        a.pop(Gpr::Rsi); // dst_ref
+                        stack_height = stack_height.saturating_sub(4);
+                        let packed: u64 = (data_idx as u64) | (elem_bytes << 32);
+                        a.mov_ri64(Gpr::Rcx, packed);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_array_init_data as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.test_rr32(Gpr::Rax, Gpr::Rax);
+                        a.jcc(Cond::E, trap_oob);
+                        need_oob_stub = true;
+                        last_was_v128 = false;
+                    }
+                    19 => {
+                        // array.init_elem type_idx elem_idx: (dst_ref, dst_idx, src_off, len)
+                        let _type_idx = r.read_u32_leb()?;
+                        let elem_idx = r.read_u32_leb()?;
+                        a.pop(Gpr::R9);  // len
+                        a.pop(Gpr::R8);  // src_off
+                        a.pop(Gpr::Rdx); // dst_idx
+                        a.pop(Gpr::Rsi); // dst_ref
+                        stack_height = stack_height.saturating_sub(4);
+                        a.mov_ri32(Gpr::Rcx, elem_idx as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::R12);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_array_init_elem as *const () as usize);
                         a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
                         a.test_rr32(Gpr::Rax, Gpr::Rax);
                         a.jcc(Cond::E, trap_oob);

@@ -147,13 +147,60 @@ impl SpecInstance {
             }
         }
         let mut data_segs = Box::new(data_segs_vec);
+        let mut gc_heap: Vec<wasm_x32_runtime::GcObject> = Vec::new();
+        let eval_gc_expr = |expr: &wasm_x32_frontend::GlobalInitExpr,
+                            globals_slice: &[i64],
+                            heap: &mut Vec<wasm_x32_runtime::GcObject>| -> Option<i64> {
+            use wasm_x32_frontend::{GcTypeDef, GlobalInitExpr, StorageType};
+            match expr {
+                GlobalInitExpr::Const => None,
+                GlobalInitExpr::Val(v) => Some(*v),
+                GlobalInitExpr::GlobalRef(gi) => Some(globals_slice.get((*gi as usize) * 2).copied().unwrap_or(0)),
+                GlobalInitExpr::StructNew { type_idx, vals } => {
+                    heap.push(wasm_x32_runtime::GcObject { type_idx: *type_idx, is_array: false, fields: vals.clone() });
+                    Some((wasm_x32_runtime::GC_REF_TAG | heap.len() as u64) as i64)
+                }
+                GlobalInitExpr::StructNewDefault { type_idx } => {
+                    let fields = match module.gc_types.get(*type_idx as usize) {
+                        Some(GcTypeDef::Struct(fs)) => fs.iter().map(|f| match f {
+                            StorageType::Val(ValType::FuncRef | ValType::ExternRef) => -1i64,
+                            _ => 0i64,
+                        }).collect(),
+                        _ => Vec::new(),
+                    };
+                    heap.push(wasm_x32_runtime::GcObject { type_idx: *type_idx, is_array: false, fields });
+                    Some((wasm_x32_runtime::GC_REF_TAG | heap.len() as u64) as i64)
+                }
+                GlobalInitExpr::ArrayNew { type_idx, init_val, len } => {
+                    let n = (*len).min(1_000_000) as usize;
+                    heap.push(wasm_x32_runtime::GcObject { type_idx: *type_idx, is_array: true, fields: vec![*init_val; n] });
+                    Some((wasm_x32_runtime::GC_REF_TAG | heap.len() as u64) as i64)
+                }
+                GlobalInitExpr::ArrayNewDefault { type_idx, len } => {
+                    let n = (*len).min(1_000_000) as usize;
+                    let def = match module.gc_types.get(*type_idx as usize) {
+                        Some(GcTypeDef::Array(StorageType::Val(ValType::FuncRef | ValType::ExternRef))) => -1i64,
+                        _ => 0i64,
+                    };
+                    heap.push(wasm_x32_runtime::GcObject { type_idx: *type_idx, is_array: true, fields: vec![def; n] });
+                    Some((wasm_x32_runtime::GC_REF_TAG | heap.len() as u64) as i64)
+                }
+                GlobalInitExpr::ArrayNewFixed { type_idx, vals } => {
+                    heap.push(wasm_x32_runtime::GcObject { type_idx: *type_idx, is_array: true, fields: vals.clone() });
+                    Some((wasm_x32_runtime::GC_REF_TAG | heap.len() as u64) as i64)
+                }
+            }
+        };
         let mut globals: Vec<i64> = Vec::with_capacity((imported_globals.len() + module.globals.len()) * 2);
         for (lo, hi) in imported_globals {
             globals.push(lo);
             globals.push(hi);
         }
         for g in &module.globals {
-            if let Some(ref_idx) = g.init_global_ref {
+            if let Some(gc_ref) = eval_gc_expr(&g.init_gc, &globals, &mut gc_heap) {
+                globals.push(gc_ref);
+                globals.push(0);
+            } else if let Some(ref_idx) = g.init_global_ref {
                 let lo = globals.get((ref_idx as usize) * 2).copied().unwrap_or(0);
                 let hi = globals.get((ref_idx as usize) * 2 + 1).copied().unwrap_or(0);
                 globals.push(lo);
@@ -194,20 +241,23 @@ impl SpecInstance {
             .map(|&(min, _)| vec![-1i64; min as usize])
             .chain(module.tables.iter().map(|t| vec![-1i64; t.min as usize]))
             .collect();
-        let mut elem_segs_rt: Vec<Vec<u32>> = Vec::with_capacity(module.elem_segments.len());
+        let mut elem_segs_rt: Vec<Vec<i64>> = Vec::with_capacity(module.elem_segments.len());
         for es in &module.elem_segments {
+            let evaluated: Vec<i64> = es.items.iter()
+                .map(|expr| eval_gc_expr(expr, &globals, &mut gc_heap).unwrap_or(-1i64))
+                .collect();
             if es.is_passive {
-                elem_segs_rt.push(es.func_indices.clone());
+                elem_segs_rt.push(evaluated);
             } else {
                 let Some(tbl) = tables_vec.get_mut(es.table_idx as usize) else {
                     return Err("active elem segment table out of bounds".into());
                 };
                 let start = es.offset as usize;
-                if start.saturating_add(es.func_indices.len()) > tbl.len() {
+                if start.saturating_add(evaluated.len()) > tbl.len() {
                     return Err("active elem segment out of bounds".into());
                 }
-                for (i, &fi) in es.func_indices.iter().enumerate() {
-                    tbl[start + i] = if fi == u32::MAX { -1i64 } else { fi as i64 };
+                for (i, &val) in evaluated.iter().enumerate() {
+                    tbl[start + i] = val;
                 }
                 elem_segs_rt.push(Vec::new());
             }
@@ -282,7 +332,7 @@ impl SpecInstance {
             type_hashes,
             func_refs: if func_refs.is_empty() { core::ptr::null() } else { func_refs.as_ptr() },
             num_funcs: total_funcs,
-            gc_heap: Vec::new(),
+            gc_heap,
             type_supers: module.type_supers.clone(),
             func_type_indices,
         });

@@ -1295,7 +1295,7 @@ pub struct GcObject {
 pub struct RuntimeTables {
     pub tables: Vec<Vec<i64>>,
     pub table_max: Vec<Option<u32>>,
-    pub elem_segments: Vec<Vec<u32>>,
+    pub elem_segments: Vec<Vec<i64>>,
     pub func_type_hashes: Vec<u64>,
     pub type_hashes: Vec<u64>,
     pub func_refs: *const usize,
@@ -1587,6 +1587,127 @@ pub extern "C" fn wasm_x32_array_fill(
     1
 }
 
+fn read_le_elem(seg: &[u8], off: usize, elem_bytes: usize) -> i64 {
+    match elem_bytes {
+        1 => seg[off] as i64,
+        2 => u16::from_le_bytes([seg[off], seg[off + 1]]) as i64,
+        4 => u32::from_le_bytes(seg[off..off + 4].try_into().unwrap()) as i64,
+        8 => i64::from_le_bytes(seg[off..off + 8].try_into().unwrap()),
+        _ => 0,
+    }
+}
+
+pub extern "C" fn wasm_x32_array_new_data(
+    vmctx: *mut VMContext,
+    type_idx: u32,
+    data_idx: u32,
+    elem_bytes: u32,
+    src_off: u32,
+    len: u32,
+) -> i64 {
+    if vmctx.is_null() || len > 1_000_000 { return -1; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 || ctx.host_helpers_ptr == 0 { return -1; }
+    let segs = unsafe { &*(ctx.host_helpers_ptr as *const Vec<Vec<u8>>) };
+    let Some(seg) = segs.get(data_idx as usize) else { return -1; };
+    let eb = elem_bytes as u64;
+    let Some(byte_len) = (len as u64).checked_mul(eb) else { return -1; };
+    let Some(end) = (src_off as u64).checked_add(byte_len) else { return -1; };
+    if end > seg.len() as u64 { return -1; }
+    let mut fields = Vec::with_capacity(len as usize);
+    let mut pos = src_off as usize;
+    for _ in 0..(len as usize) {
+        fields.push(read_le_elem(seg, pos, elem_bytes as usize));
+        pos += elem_bytes as usize;
+    }
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    rt.gc_heap.push(GcObject { type_idx, is_array: true, fields });
+    (GC_REF_TAG | (rt.gc_heap.len() as u64)) as i64
+}
+
+pub extern "C" fn wasm_x32_array_new_elem(
+    vmctx: *mut VMContext,
+    type_idx: u32,
+    elem_idx: u32,
+    src_off: u32,
+    len: u32,
+) -> i64 {
+    if vmctx.is_null() || len > 1_000_000 { return -1; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return -1; }
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let Some(elem) = rt.elem_segments.get(elem_idx as usize) else { return -1; };
+    let Some(end) = (src_off as u64).checked_add(len as u64) else { return -1; };
+    if end > elem.len() as u64 { return -1; }
+    let s = src_off as usize;
+    let n = len as usize;
+    let fields: Vec<i64> = elem[s..s + n].to_vec();
+    rt.gc_heap.push(GcObject { type_idx, is_array: true, fields });
+    (GC_REF_TAG | (rt.gc_heap.len() as u64)) as i64
+}
+
+pub extern "C" fn wasm_x32_array_init_data(
+    vmctx: *mut VMContext,
+    dst_ref: i64,
+    dst_idx: u32,
+    packed_data_elem: u64,
+    src_off: u32,
+    len: u32,
+) -> u32 {
+    if vmctx.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 || ctx.host_helpers_ptr == 0 { return 0; }
+    let Some(oid) = gc_obj_index(dst_ref) else { return 0; };
+    let data_idx = (packed_data_elem & 0xFFFF_FFFF) as usize;
+    let elem_bytes = (packed_data_elem >> 32) as usize;
+    let segs = unsafe { &*(ctx.host_helpers_ptr as *const Vec<Vec<u8>>) };
+    let Some(seg) = segs.get(data_idx) else { return 0; };
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let Some(obj) = rt.gc_heap.get_mut(oid) else { return 0; };
+    let Some(dst_end) = (dst_idx as u64).checked_add(len as u64) else { return 0; };
+    let Some(byte_len) = (len as u64).checked_mul(elem_bytes as u64) else { return 0; };
+    let Some(src_end) = (src_off as u64).checked_add(byte_len) else { return 0; };
+    if dst_end > obj.fields.len() as u64 || src_end > seg.len() as u64 {
+        return 0;
+    }
+    let mut pos = src_off as usize;
+    for i in 0..(len as usize) {
+        obj.fields[dst_idx as usize + i] = read_le_elem(seg, pos, elem_bytes);
+        pos += elem_bytes;
+    }
+    1
+}
+
+pub extern "C" fn wasm_x32_array_init_elem(
+    vmctx: *mut VMContext,
+    dst_ref: i64,
+    dst_idx: u32,
+    elem_idx: u32,
+    src_off: u32,
+    len: u32,
+) -> u32 {
+    if vmctx.is_null() { return 0; }
+    let ctx = unsafe { &*vmctx };
+    if ctx.tables_ptr == 0 { return 0; }
+    let Some(oid) = gc_obj_index(dst_ref) else { return 0; };
+    let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
+    let (Some(dlen), Some(slen)) = (
+        rt.gc_heap.get(oid).map(|o| o.fields.len()),
+        rt.elem_segments.get(elem_idx as usize).map(|e| e.len()),
+    ) else { return 0; };
+    let Some(dst_end) = (dst_idx as u64).checked_add(len as u64) else { return 0; };
+    let Some(src_end) = (src_off as u64).checked_add(len as u64) else { return 0; };
+    if dst_end > dlen as u64 || src_end > slen as u64 {
+        return 0;
+    }
+    let s = src_off as usize;
+    let d = dst_idx as usize;
+    let n = len as usize;
+    let vals: Vec<i64> = rt.elem_segments[elem_idx as usize][s..s + n].to_vec();
+    rt.gc_heap[oid].fields[d..d + n].copy_from_slice(&vals);
+    1
+}
+
 pub extern "C" fn wasm_x32_array_copy(
     vmctx: *mut VMContext,
     dst_ref: i64,
@@ -1730,7 +1851,7 @@ pub extern "C" fn wasm_x32_table_init(
     let s = src as usize;
     let d = dst as usize;
     let n = len as usize;
-    for i in 0..n { let v = elem[s + i]; tbl[d + i] = if v == u32::MAX { -1i64 } else { v as i64 }; }
+    tbl[d..d + n].copy_from_slice(&elem[s..s + n]);
     1
 }
 

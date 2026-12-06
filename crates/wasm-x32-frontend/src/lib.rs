@@ -127,13 +127,26 @@ pub struct MemoryPlan {
     pub is_memory64: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobalInitExpr {
+    Const,
+    Val(i64),
+    GlobalRef(u32),
+    ArrayNewDefault { type_idx: u32, len: u32 },
+    ArrayNew { type_idx: u32, init_val: i64, len: u32 },
+    ArrayNewFixed { type_idx: u32, vals: Vec<i64> },
+    StructNewDefault { type_idx: u32 },
+    StructNew { type_idx: u32, vals: Vec<i64> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalDecl {
     pub val_type: ValType,
     pub mutable: bool,
     pub init_i64: i64,
     pub init_hi64: i64,
     pub init_global_ref: Option<u32>,
+    pub init_gc: GlobalInitExpr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,7 +189,7 @@ pub struct TablePlan {
 pub struct ElemSegment {
     pub table_idx: u32,
     pub offset: u32,
-    pub func_indices: Vec<u32>,
+    pub items: Vec<GlobalInitExpr>,
     pub is_passive: bool,
 }
 
@@ -725,36 +738,90 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                 for _ in 0..count {
                     let val_type = sr.read_val_type()?;
                     let mutable = sr.read_u8()? != 0;
-                    let init_op = sr.read_u8()?;
+                    let mut init_i64 = 0i64;
                     let mut init_hi64 = 0i64;
                     let mut init_global_ref = None;
-                    let init_i64 = match init_op {
-                        0x41 => sr.read_i64_leb()?,
-                        0x42 => sr.read_i64_leb()?,
-                        0x43 => u32::from_le_bytes(sr.read_bytes(4)?.try_into().unwrap()) as i64,
-                        0x44 => i64::from_le_bytes(sr.read_bytes(8)?.try_into().unwrap()),
-                        0xD0 => { let _ = sr.read_i64_leb()?; -1i64 }
-                        0xD2 => sr.read_u32_leb()? as i64,
-                        0x23 => {
-                            let gi = sr.read_u32_leb()?;
-                            init_global_ref = Some(gi);
-                            0
-                        }
-                        0xFD => {
-                            let sub = sr.read_u32_leb()?;
-                            if sub != 12 {
-                                return Err(DecodeError::InvalidTypeTag(0xFD));
+                    let mut init_gc = GlobalInitExpr::Const;
+                    let mut cstack: Vec<i64> = Vec::new();
+                    loop {
+                        let op = sr.read_u8()?;
+                        match op {
+                            0x0B => break,
+                            0x41 => cstack.push(sr.read_i64_leb()?),
+                            0x42 => cstack.push(sr.read_i64_leb()?),
+                            0x43 => cstack.push(u32::from_le_bytes(sr.read_bytes(4)?.try_into().unwrap()) as i64),
+                            0x44 => cstack.push(i64::from_le_bytes(sr.read_bytes(8)?.try_into().unwrap())),
+                            0xD0 => { let _ = sr.read_i64_leb()?; cstack.push(-1i64); }
+                            0xD2 => cstack.push(sr.read_u32_leb()? as i64),
+                            0x23 => {
+                                let gi = sr.read_u32_leb()?;
+                                init_global_ref = Some(gi);
+                                cstack.push(0);
                             }
-                            let b = sr.read_bytes(16)?;
-                            let lo = i64::from_le_bytes(b[0..8].try_into().unwrap());
-                            init_hi64 = i64::from_le_bytes(b[8..16].try_into().unwrap());
-                            lo
+                            0xFD => {
+                                let sub = sr.read_u32_leb()?;
+                                if sub != 12 {
+                                    return Err(DecodeError::InvalidTypeTag(0xFD));
+                                }
+                                let b = sr.read_bytes(16)?;
+                                let lo = i64::from_le_bytes(b[0..8].try_into().unwrap());
+                                init_hi64 = i64::from_le_bytes(b[8..16].try_into().unwrap());
+                                cstack.push(lo);
+                            }
+                            0xFB => {
+                                let sub = sr.read_u32_leb()?;
+                                match sub {
+                                    0 => {
+                                        let type_idx = sr.read_u32_leb()?;
+                                        let n = match info.gc_types.get(type_idx as usize) {
+                                            Some(GcTypeDef::Struct(f)) => f.len(),
+                                            _ => return Err(DecodeError::InvalidTypeTag(0xFB)),
+                                        };
+                                        if cstack.len() < n { return Err(DecodeError::InvalidTypeTag(0xFB)); }
+                                        let vals = cstack.split_off(cstack.len() - n);
+                                        init_gc = GlobalInitExpr::StructNew { type_idx, vals };
+                                        cstack.push(0);
+                                    }
+                                    1 => {
+                                        let type_idx = sr.read_u32_leb()?;
+                                        init_gc = GlobalInitExpr::StructNewDefault { type_idx };
+                                        cstack.push(0);
+                                    }
+                                    6 => {
+                                        let type_idx = sr.read_u32_leb()?;
+                                        let len = cstack.pop().ok_or(DecodeError::InvalidTypeTag(0xFB))? as u32;
+                                        let init_val = cstack.pop().ok_or(DecodeError::InvalidTypeTag(0xFB))?;
+                                        init_gc = GlobalInitExpr::ArrayNew { type_idx, init_val, len };
+                                        cstack.push(0);
+                                    }
+                                    7 => {
+                                        let type_idx = sr.read_u32_leb()?;
+                                        let len = cstack.pop().ok_or(DecodeError::InvalidTypeTag(0xFB))? as u32;
+                                        init_gc = GlobalInitExpr::ArrayNewDefault { type_idx, len };
+                                        cstack.push(0);
+                                    }
+                                    8 => {
+                                        let type_idx = sr.read_u32_leb()?;
+                                        let len = sr.read_u32_leb()? as usize;
+                                        if cstack.len() < len { return Err(DecodeError::InvalidTypeTag(0xFB)); }
+                                        let vals = cstack.split_off(cstack.len() - len);
+                                        init_gc = GlobalInitExpr::ArrayNewFixed { type_idx, vals };
+                                        cstack.push(0);
+                                    }
+                                    26 | 27 => {}
+                                    28 => {
+                                        let v = cstack.pop().ok_or(DecodeError::InvalidTypeTag(0xFB))?;
+                                        let tagged = (0x4000_0000_0000_0000u64 | ((v as u32 & 0x7FFF_FFFF) as u64)) as i64;
+                                        cstack.push(tagged);
+                                    }
+                                    _ => return Err(DecodeError::InvalidTypeTag(0xFB)),
+                                }
+                            }
+                            other => return Err(DecodeError::InvalidTypeTag(other)),
                         }
-                        other => return Err(DecodeError::InvalidTypeTag(other)),
-                    };
-                    let end_op = sr.read_u8()?;
-                    if end_op != 0x0B {
-                        return Err(DecodeError::InvalidTypeTag(end_op));
+                    }
+                    if let Some(&v) = cstack.last() {
+                        init_i64 = v;
                     }
                     info.globals.push(GlobalDecl {
                         val_type,
@@ -762,6 +829,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         init_i64,
                         init_hi64,
                         init_global_ref,
+                        init_gc,
                     });
                 }
             }
@@ -803,24 +871,24 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             let end_op = sr.read_u8()?;
                             if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
                             let n = sr.read_u32_leb()?;
-                            let mut funcs = Vec::with_capacity(n as usize);
-                            for _ in 0..n { funcs.push(sr.read_u32_leb()?); }
+                            let mut items = Vec::with_capacity(n as usize);
+                            for _ in 0..n { items.push(GlobalInitExpr::Val(sr.read_u32_leb()? as i64)); }
                             info.elem_segments.push(ElemSegment {
                                 table_idx: 0,
                                 offset,
-                                func_indices: funcs,
+                                items,
                                 is_passive: false,
                             });
                         }
                         1 | 3 => {
                             let _kind = sr.read_u8()?;
                             let n = sr.read_u32_leb()?;
-                            let mut funcs = Vec::with_capacity(n as usize);
-                            for _ in 0..n { funcs.push(sr.read_u32_leb()?); }
+                            let mut items = Vec::with_capacity(n as usize);
+                            for _ in 0..n { items.push(GlobalInitExpr::Val(sr.read_u32_leb()? as i64)); }
                             info.elem_segments.push(ElemSegment {
                                 table_idx: 0,
                                 offset: 0,
-                                func_indices: if flags == 3 { Vec::new() } else { funcs },
+                                items: if flags == 3 { Vec::new() } else { items },
                                 is_passive: true,
                             });
                         }
@@ -833,12 +901,12 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
                             let _kind = sr.read_u8()?;
                             let n = sr.read_u32_leb()?;
-                            let mut funcs = Vec::with_capacity(n as usize);
-                            for _ in 0..n { funcs.push(sr.read_u32_leb()?); }
+                            let mut items = Vec::with_capacity(n as usize);
+                            for _ in 0..n { items.push(GlobalInitExpr::Val(sr.read_u32_leb()? as i64)); }
                             info.elem_segments.push(ElemSegment {
                                 table_idx,
                                 offset,
-                                func_indices: funcs,
+                                items,
                                 is_passive: false,
                             });
                         }
@@ -859,29 +927,83 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                                 let _reftype = sr.read_ref_type_byte()?;
                             }
                             let n = sr.read_u32_leb()?;
-                            let mut funcs = Vec::with_capacity(n as usize);
+                            let mut items = Vec::with_capacity(n as usize);
                             for _ in 0..n {
-                                let eop = sr.read_u8()?;
-                                match eop {
-                                    0xD2 => {
-                                        let fi = sr.read_u32_leb()?;
-                                        let end_op = sr.read_u8()?;
-                                        if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
-                                        funcs.push(fi);
+                                let mut cstack: Vec<i64> = Vec::new();
+                                let mut item_expr: Option<GlobalInitExpr> = None;
+                                loop {
+                                    let eop = sr.read_u8()?;
+                                    match eop {
+                                        0x0B => break,
+                                        0x41 => cstack.push(sr.read_i64_leb()?),
+                                        0x42 => cstack.push(sr.read_i64_leb()?),
+                                        0x43 => cstack.push(u32::from_le_bytes(sr.read_bytes(4)?.try_into().unwrap()) as i64),
+                                        0x44 => cstack.push(i64::from_le_bytes(sr.read_bytes(8)?.try_into().unwrap())),
+                                        0xD0 => { let _ht = sr.read_i64_leb()?; cstack.push(-1i64); }
+                                        0xD2 => cstack.push(sr.read_u32_leb()? as i64),
+                                        0x23 => {
+                                            let gi = sr.read_u32_leb()?;
+                                            item_expr = Some(GlobalInitExpr::GlobalRef(gi));
+                                            cstack.push(0);
+                                        }
+                                        0xFB => {
+                                            let sub = sr.read_u32_leb()?;
+                                            match sub {
+                                                0 => {
+                                                    let type_idx = sr.read_u32_leb()?;
+                                                    let nf = match info.gc_types.get(type_idx as usize) {
+                                                        Some(GcTypeDef::Struct(f)) => f.len(),
+                                                        _ => return Err(DecodeError::InvalidTypeTag(0xFB)),
+                                                    };
+                                                    if cstack.len() < nf { return Err(DecodeError::InvalidTypeTag(0xFB)); }
+                                                    let vals = cstack.split_off(cstack.len() - nf);
+                                                    item_expr = Some(GlobalInitExpr::StructNew { type_idx, vals });
+                                                    cstack.push(0);
+                                                }
+                                                1 => {
+                                                    let type_idx = sr.read_u32_leb()?;
+                                                    item_expr = Some(GlobalInitExpr::StructNewDefault { type_idx });
+                                                    cstack.push(0);
+                                                }
+                                                6 => {
+                                                    let type_idx = sr.read_u32_leb()?;
+                                                    let len = cstack.pop().ok_or(DecodeError::InvalidTypeTag(0xFB))? as u32;
+                                                    let init_val = cstack.pop().ok_or(DecodeError::InvalidTypeTag(0xFB))?;
+                                                    item_expr = Some(GlobalInitExpr::ArrayNew { type_idx, init_val, len });
+                                                    cstack.push(0);
+                                                }
+                                                7 => {
+                                                    let type_idx = sr.read_u32_leb()?;
+                                                    let len = cstack.pop().ok_or(DecodeError::InvalidTypeTag(0xFB))? as u32;
+                                                    item_expr = Some(GlobalInitExpr::ArrayNewDefault { type_idx, len });
+                                                    cstack.push(0);
+                                                }
+                                                8 => {
+                                                    let type_idx = sr.read_u32_leb()?;
+                                                    let len = sr.read_u32_leb()? as usize;
+                                                    if cstack.len() < len { return Err(DecodeError::InvalidTypeTag(0xFB)); }
+                                                    let vals = cstack.split_off(cstack.len() - len);
+                                                    item_expr = Some(GlobalInitExpr::ArrayNewFixed { type_idx, vals });
+                                                    cstack.push(0);
+                                                }
+                                                26 | 27 => {}
+                                                28 => {
+                                                    let v = cstack.pop().ok_or(DecodeError::InvalidTypeTag(0xFB))?;
+                                                    let tagged = (0x4000_0000_0000_0000u64 | ((v as u32 & 0x7FFF_FFFF) as u64)) as i64;
+                                                    cstack.push(tagged);
+                                                }
+                                                _ => return Err(DecodeError::InvalidTypeTag(0xFB)),
+                                            }
+                                        }
+                                        other_op => return Err(DecodeError::InvalidTypeTag(other_op)),
                                     }
-                                    0xD0 => {
-                                        let _ht = sr.read_i64_leb()?;
-                                        let end_op = sr.read_u8()?;
-                                        if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
-                                        funcs.push(u32::MAX);
-                                    }
-                                    other_op => return Err(DecodeError::InvalidTypeTag(other_op)),
                                 }
+                                items.push(item_expr.unwrap_or_else(|| GlobalInitExpr::Val(cstack.last().copied().unwrap_or(-1i64))));
                             }
                             info.elem_segments.push(ElemSegment {
                                 table_idx,
                                 offset,
-                                func_indices: if flags == 7 { Vec::new() } else { funcs },
+                                items: if flags == 7 { Vec::new() } else { items },
                                 is_passive,
                             });
                         }
