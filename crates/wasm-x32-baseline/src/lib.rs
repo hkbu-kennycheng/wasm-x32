@@ -2697,6 +2697,10 @@ pub fn compile_function(
                             0
                         };
                         a.pop(Gpr::Rcx); // len
+                        if elem == StorageType::Val(ValType::V128) {
+                            // 2 i64 words per v128 element: shl ecx, 1
+                            a.emit_u8(0xD1); a.emit_u8(0xE1);
+                        }
                         a.mov_ri64(Gpr::Rdx, init_val);
                         a.mov_ri32(Gpr::Rsi, type_idx as i32);
                         a.mov_rr64(Gpr::Rdi, Gpr::R12);
@@ -2742,6 +2746,7 @@ pub fn compile_function(
                             Some(GcTypeDef::Array(StorageType::I16)) => 2,
                             Some(GcTypeDef::Array(StorageType::Val(ValType::I32 | ValType::F32))) => 4,
                             Some(GcTypeDef::Array(StorageType::Val(ValType::I64 | ValType::F64))) => 8,
+                            Some(GcTypeDef::Array(StorageType::Val(ValType::V128))) => 16,
                             _ => return Err(format!("invalid array.new_data type {}", type_idx)),
                         };
                         a.pop(Gpr::R9); // len
@@ -2790,17 +2795,23 @@ pub fn compile_function(
                             Some(GcTypeDef::Array(e)) => *e,
                             _ => return Err(format!("invalid array type {}", type_idx)),
                         };
+                        let is_v128 = elem == StorageType::Val(ValType::V128);
                         let mode: i32 = match (sub, elem) {
                             (12, StorageType::I8) => 1,
                             (13, StorageType::I8) => 2,
                             (12, StorageType::I16) => 3,
                             (13, StorageType::I16) => 4,
+                            (11, StorageType::Val(ValType::V128)) => 5,
                             _ => 0,
                         };
                         a.pop(Gpr::Rdx); // idx
                         a.pop(Gpr::Rsi); // obj_ref
-                        stack_height = stack_height.saturating_sub(1);
-                        a.sub_ri64(Gpr::Rsp, 8);
+                        if is_v128 {
+                            a.sub_ri64(Gpr::Rsp, 16);
+                        } else {
+                            stack_height = stack_height.saturating_sub(1);
+                            a.sub_ri64(Gpr::Rsp, 8);
+                        }
                         a.mov_rr64(Gpr::R8, Gpr::Rsp);
                         a.mov_ri32(Gpr::Rcx, mode);
                         a.mov_rr64(Gpr::Rdi, Gpr::R12);
@@ -2811,7 +2822,7 @@ pub fn compile_function(
                         a.test_rr32(Gpr::Rax, Gpr::Rax);
                         a.jcc(Cond::E, trap_oob);
                         need_oob_stub = true;
-                        last_was_v128 = false;
+                        last_was_v128 = is_v128;
                     }
                     14 => {
                         // array.set type_idx: (obj_ref, idx, val)
@@ -2892,6 +2903,7 @@ pub fn compile_function(
                             Some(GcTypeDef::Array(StorageType::I16)) => 2,
                             Some(GcTypeDef::Array(StorageType::Val(ValType::I32 | ValType::F32))) => 4,
                             Some(GcTypeDef::Array(StorageType::Val(ValType::I64 | ValType::F64))) => 8,
+                            Some(GcTypeDef::Array(StorageType::Val(ValType::V128))) => 16,
                             _ => return Err(format!("invalid array.init_data type {}", type_idx)),
                         };
                         a.pop(Gpr::R9);  // len

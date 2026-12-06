@@ -1528,6 +1528,15 @@ pub extern "C" fn wasm_x32_array_get(
     let Some(oid) = gc_obj_index(obj_ref) else { return 0; };
     let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
     let Some(obj) = rt.gc_heap.get(oid) else { return 0; };
+    if mode == 5 {
+        let base = (idx as usize).saturating_mul(2);
+        let (Some(&lo), Some(&hi)) = (obj.fields.get(base), obj.fields.get(base + 1)) else { return 0; };
+        unsafe {
+            *out_val = lo;
+            *out_val.add(1) = hi;
+        }
+        return 1;
+    }
     let Some(&raw) = obj.fields.get(idx as usize) else { return 0; };
     unsafe { *out_val = apply_gc_load_mode(raw, mode); }
     1
@@ -1614,11 +1623,19 @@ pub extern "C" fn wasm_x32_array_new_data(
     let Some(byte_len) = (len as u64).checked_mul(eb) else { return -1; };
     let Some(end) = (src_off as u64).checked_add(byte_len) else { return -1; };
     if end > seg.len() as u64 { return -1; }
-    let mut fields = Vec::with_capacity(len as usize);
+    let mut fields = Vec::with_capacity(if elem_bytes == 16 { len as usize * 2 } else { len as usize });
     let mut pos = src_off as usize;
-    for _ in 0..(len as usize) {
-        fields.push(read_le_elem(seg, pos, elem_bytes as usize));
-        pos += elem_bytes as usize;
+    if elem_bytes == 16 {
+        for _ in 0..(len as usize) {
+            fields.push(i64::from_le_bytes(seg[pos..pos + 8].try_into().unwrap()));
+            fields.push(i64::from_le_bytes(seg[pos + 8..pos + 16].try_into().unwrap()));
+            pos += 16;
+        }
+    } else {
+        for _ in 0..(len as usize) {
+            fields.push(read_le_elem(seg, pos, elem_bytes as usize));
+            pos += elem_bytes as usize;
+        }
     }
     let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
     rt.gc_heap.push(GcObject { type_idx, is_array: true, fields });
@@ -1667,6 +1684,20 @@ pub extern "C" fn wasm_x32_array_init_data(
     let Some(dst_end) = (dst_idx as u64).checked_add(len as u64) else { return 0; };
     let Some(byte_len) = (len as u64).checked_mul(elem_bytes as u64) else { return 0; };
     let Some(src_end) = (src_off as u64).checked_add(byte_len) else { return 0; };
+    if elem_bytes == 16 {
+        let Some(dst_words_end) = dst_end.checked_mul(2) else { return 0; };
+        if dst_words_end > obj.fields.len() as u64 || src_end > seg.len() as u64 {
+            return 0;
+        }
+        let mut pos = src_off as usize;
+        let base = (dst_idx as usize) * 2;
+        for i in 0..(len as usize) {
+            obj.fields[base + i * 2] = i64::from_le_bytes(seg[pos..pos + 8].try_into().unwrap());
+            obj.fields[base + i * 2 + 1] = i64::from_le_bytes(seg[pos + 8..pos + 16].try_into().unwrap());
+            pos += 16;
+        }
+        return 1;
+    }
     if dst_end > obj.fields.len() as u64 || src_end > seg.len() as u64 {
         return 0;
     }

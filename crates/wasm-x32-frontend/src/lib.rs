@@ -558,7 +558,9 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
             if sec_id <= last_section_id && sec_id != 12 {
                 return Err(DecodeError::SectionOrder);
             }
-            last_section_id = sec_id;
+            if sec_id != 12 {
+                last_section_id = sec_id;
+            }
         }
 
         let mut sr = Reader::new(sec_bytes);
