@@ -80,10 +80,11 @@ struct RegisteredGlobal {
 struct RegisteredEnv {
     funcs: HashMap<(String, String), (usize, u64)>,
     globals: HashMap<(String, String), RegisteredGlobal>,
-    memories: HashMap<(String, String), (u32, Option<u32>, bool, *const LinearMemory)>,
+    memories: HashMap<(String, String), (u32, Option<u32>, bool, *mut LinearMemory)>,
     tables: HashMap<(String, String), (u32, Option<u32>, bool, *mut Vec<i64>)>,
     tags: HashMap<(String, String), (u64, u64)>,
     _trampolines: Vec<wasm_x32_runtime::ExecutableCode>,
+    _failed_instances: Vec<Box<SpecInstance>>,
 }
 
 struct SpecInstance {
@@ -107,7 +108,7 @@ impl SpecInstance {
     fn from_wasm(
         wasm: Vec<u8>,
         env: &mut RegisteredEnv,
-    ) -> Result<Self, String> {
+    ) -> Result<Box<Self>, String> {
         let module = parse_module(&wasm).map_err(|e| format!("parse_module: {}", e))?;
 
         let mut imported_func_ptrs: Vec<usize> = Vec::new();
@@ -116,7 +117,7 @@ impl SpecInstance {
         let mut extra_foreign_funcs: Vec<(usize, u64)> = Vec::new();
         let mut imported_tables: Vec<(u32, Option<u32>, *mut Vec<i64>)> = Vec::new();
         let mut tag_ids: Vec<u64> = Vec::new();
-        let mut imported_mems: Vec<(u32, Option<u32>, *const LinearMemory)> = Vec::new();
+        let mut imported_mems: Vec<(u32, Option<u32>, *mut LinearMemory)> = Vec::new();
         for imp in &module.imports {
             let key = (module.name(imp.module).to_string(), module.name(imp.field).to_string());
             match imp.kind {
@@ -214,7 +215,7 @@ impl SpecInstance {
         for (mi, plan) in module.memories.iter().enumerate() {
             if let Some(&(min_p, max_p, mptr)) = imported_mems.get(mi) {
                 if !mptr.is_null() {
-                    mems_vec.push(unsafe { (*mptr).shallow_alias() });
+                    mems_vec.push(unsafe { LinearMemory::shallow_alias(mptr) });
                 } else {
                     mems_vec.push(LinearMemory::new(min_p, max_p)?);
                 }
@@ -233,15 +234,6 @@ impl SpecInstance {
             if seg.is_passive {
                 data_segs_vec.push(wasm[src..src + len].to_vec());
             } else {
-                let Some(mem) = memories.get_mut(seg.mem_idx.0 as usize) else {
-                    return Err("active data segment out of bounds".into());
-                };
-                if seg.offset > mem.len() as u64 || (seg.offset as usize).saturating_add(len) > mem.len() {
-                    return Err("active data segment out of bounds".into());
-                }
-                let start = seg.offset as usize;
-                mem.as_mut_slice()[start..start + len]
-                    .copy_from_slice(&wasm[src..src + len]);
                 data_segs_vec.push(Vec::new());
             }
         }
@@ -438,8 +430,7 @@ impl SpecInstance {
             type_hashes.push(h);
         }
         let mut elem_segs_rt: Vec<Vec<i64>> = Vec::with_capacity(module.elem_segments.len());
-        let mut elem_oob = false;
-        let mut wrote_shared_elem = false;
+        let mut active_elems: Vec<(usize, usize, Vec<i64>)> = Vec::new();
         for es in &module.elem_segments {
             let evaluated: Vec<i64> = es.items.iter()
                 .map(|expr| eval_gc_expr(expr, &globals, &mut gc_heap).unwrap_or(-1i64))
@@ -447,48 +438,9 @@ impl SpecInstance {
             if es.is_passive {
                 elem_segs_rt.push(evaluated);
             } else {
-                let ti = es.table_idx as usize;
-                let shared_ptr = shared_tables.get(ti).copied().flatten();
-                let tbl: &mut Vec<i64> = if let Some(sp) = shared_ptr {
-                    unsafe { &mut *sp }
-                } else if let Some(t) = tables_vec.get_mut(ti) {
-                    t
-                } else {
-                    elem_oob = true;
-                    break;
-                };
-                let start = es.offset as usize;
-                if start.saturating_add(evaluated.len()) > tbl.len() {
-                    elem_oob = true;
-                    break;
-                }
-                for (i, &val) in evaluated.iter().enumerate() {
-                    if shared_ptr.is_some() && val >= 0 && (val as usize) < func_refs.len() {
-                        let fi = val as usize;
-                        let raw_ptr = func_refs[fi];
-                        let fhash = func_type_hashes.get(fi).copied().unwrap_or(0);
-                        if raw_ptr != 0 {
-                            tbl[start + i] = wasm_x32_runtime::register_cross_mod_func(raw_ptr, fhash);
-                            wrote_shared_elem = true;
-                        } else {
-                            tbl[start + i] = val;
-                        }
-                    } else {
-                        tbl[start + i] = val;
-                    }
-                }
+                active_elems.push((es.table_idx as usize, es.offset as usize, evaluated));
                 elem_segs_rt.push(Vec::new());
             }
-        }
-        if elem_oob {
-            if wrote_shared_elem {
-                for (_, res) in compiled.into_iter() {
-                    if let Ok(cf) = res {
-                        env._trampolines.push(cf.code);
-                    }
-                }
-            }
-            return Err("active elem segment out of bounds".into());
         }
         let mut rt_tables = Box::new(RuntimeTables {
             tables: tables_vec,
@@ -514,7 +466,7 @@ impl SpecInstance {
         if !func_refs.is_empty() {
             vmctx.func_refs_ptr = func_refs.as_ptr() as usize;
         }
-        let mut inst = Self {
+        let mut inst = Box::new(Self {
             wasm,
             module,
             exports,
@@ -529,23 +481,84 @@ impl SpecInstance {
             _simdutf: simdutf,
             vmctx,
             tainted: false,
-        };
+        });
+        let vmctx_addr = (&inst.vmctx as *const VMContext) as usize;
+        let mut wrote_shared_elem = false;
+        // 1. Apply active element segments (per Wasm spec: elem before data)
+        for (ti, start, evaluated) in active_elems {
+            let shared_ptr = inst._tables.shared_tables.get(ti).copied().flatten();
+            let tbl_len = if let Some(sp) = shared_ptr {
+                unsafe { (*sp).len() }
+            } else if let Some(t) = inst._tables.tables.get(ti) {
+                t.len()
+            } else {
+                if wrote_shared_elem { env._failed_instances.push(inst); }
+                return Err("active elem segment out of bounds".into());
+            };
+            if start.saturating_add(evaluated.len()) > tbl_len {
+                if wrote_shared_elem { env._failed_instances.push(inst); }
+                return Err("active elem segment out of bounds".into());
+            }
+            for (i, &val) in evaluated.iter().enumerate() {
+                let store_val = if shared_ptr.is_some() && val >= 0 && (val as usize) < inst._func_refs.len() {
+                    let fi = val as usize;
+                    let raw_ptr = inst._func_refs[fi];
+                    let fhash = inst._tables.func_type_hashes.get(fi).copied().unwrap_or(0);
+                    if raw_ptr != 0 {
+                        let wptr = if let Ok(code) = make_vmctx_wrapper(raw_ptr, vmctx_addr) {
+                            let ep = code.entry_ptr();
+                            env._trampolines.push(code);
+                            ep
+                        } else {
+                            raw_ptr
+                        };
+                        wrote_shared_elem = true;
+                        wasm_x32_runtime::register_cross_mod_func(wptr, fhash)
+                    } else {
+                        val
+                    }
+                } else {
+                    val
+                };
+                if let Some(sp) = shared_ptr {
+                    unsafe { (*sp)[start + i] = store_val; }
+                } else {
+                    inst._tables.tables[ti][start + i] = store_val;
+                }
+            }
+        }
+        // 2. Apply active data segments
+        for seg in &inst.module.data_segments {
+            if !seg.is_passive {
+                let len = seg.data_len as usize;
+                let src = seg.data_offset as usize;
+                let oob = match inst._memories.get_mut(seg.mem_idx.0 as usize) {
+                    Some(mem) if seg.offset <= mem.len() as u64 && (seg.offset as usize).saturating_add(len) <= mem.len() => {
+                        let start = seg.offset as usize;
+                        mem.as_mut_slice()[start..start + len].copy_from_slice(&inst.wasm[src..src + len]);
+                        false
+                    }
+                    _ => true,
+                };
+                if oob {
+                    if wrote_shared_elem { env._failed_instances.push(inst); }
+                    return Err("active data segment out of bounds".into());
+                }
+            }
+        }
+        // 3. Run start function
         if let Some(start_fi) = inst.module.start_func {
             if !inst.all_callees_ready(start_fi.0) {
+                if wrote_shared_elem { env._failed_instances.push(inst); }
                 return Err("start func not ready".into());
             }
             let ptr = inst._func_refs.get(start_fi.0 as usize).copied().unwrap_or(0);
             if ptr == 0 {
+                if wrote_shared_elem { env._failed_instances.push(inst); }
                 return Err("start func uncompiled".into());
             }
             if let Err(trap) = unsafe { invoke_jit_args(ptr, &mut inst.vmctx, &[]) } {
-                if wrote_shared_elem {
-                    for (_, res) in inst.compiled.into_iter() {
-                        if let Ok(cf) = res {
-                            env._trampolines.push(cf.code);
-                        }
-                    }
-                }
+                if wrote_shared_elem { env._failed_instances.push(inst); }
                 return Err(format!("start trap: {:?}", trap));
             }
         }
@@ -624,6 +637,10 @@ impl SpecInstance {
 
         if !self.all_callees_ready(func_idx.0) {
             return InvokeOutcome::Skipped;
+        }
+        if let Some(m0) = self._memories.first() {
+            self.vmctx.mem0_base = m0.base_ptr() as usize;
+            self.vmctx.mem0_len = m0.len();
         }
         let entry_ptr = match self.compiled.get(&func_idx.0) {
             Some(Ok(cf)) => cf.code.entry_ptr(),
@@ -883,7 +900,7 @@ fn run_wast_file(path: &Path) -> FileStats {
         env.globals.insert(("spectest".into(), "global_f32".into()), mk_g(ValType::F32, (666.6f32).to_bits() as i64));
         env.globals.insert(("spectest".into(), "global_f64".into()), mk_g(ValType::F64, (666.6f64).to_bits() as i64));
         wasm_x32_runtime::clear_cross_mod_funcs();
-        env.memories.insert(("spectest".into(), "memory".into()), (1, Some(2), false, core::ptr::null()));
+        env.memories.insert(("spectest".into(), "memory".into()), (1, Some(2), false, core::ptr::null_mut()));
         env.tables.insert(("spectest".into(), "table".into()), (10, Some(20), false, core::ptr::null_mut()));
     }
 
@@ -898,7 +915,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                     Ok(bytes) => match SpecInstance::from_wasm(bytes, &mut env) {
                         Ok(inst) => {
                             let idx = instances.len();
-                            instances.push(Box::new(inst));
+                            instances.push(inst);
                             if let Some(n) = id_name {
                                 named.insert(n, idx);
                             }
@@ -1005,9 +1022,9 @@ fn run_wast_file(path: &Path) -> FileStats {
                             ExportKind::Memory(mi) => {
                                 if let Some(m) = kept_mut.module.memories.get(mi.0 as usize) {
                                     let mptr = if kept_mut.module.bodies.is_empty() && kept_mut.module.data_segments.is_empty() {
-                                        core::ptr::null()
+                                        core::ptr::null_mut()
                                     } else {
-                                        kept_mut._memories.get(mi.0 as usize).map(|lm| lm as *const LinearMemory).unwrap_or(core::ptr::null())
+                                        kept_mut._memories.get_mut(mi.0 as usize).map(|lm| lm as *mut LinearMemory).unwrap_or(core::ptr::null_mut())
                                     };
                                     env.memories.insert((name.to_string(), kept_mut.module.name(exp.name).to_string()), (m.min_pages, m.max_pages, m.is_memory64, mptr));
                                 }

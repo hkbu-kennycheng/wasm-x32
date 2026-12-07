@@ -232,6 +232,7 @@ pub struct LinearMemory {
     reserved_len: usize, // includes MICRO_GUARD_SIZE
     max_pages: u32,
     _va: Option<VaReservation>,
+    parent: *mut LinearMemory,
 }
 
 unsafe impl Send for LinearMemory {}
@@ -282,6 +283,7 @@ impl LinearMemory {
             reserved_len,
             max_pages: max_p,
             _va: Some(va),
+            parent: core::ptr::null_mut(),
         })
     }
 
@@ -356,6 +358,13 @@ impl LinearMemory {
             self.base = new_ptr as *mut u8;
             self.reserved_len = needed_reserved;
             self.active_len = new_active;
+            if !self.parent.is_null() {
+                unsafe {
+                    (*self.parent).base = self.base;
+                    (*self.parent).active_len = self.active_len;
+                    (*self.parent).reserved_len = self.reserved_len;
+                }
+            }
             return Ok(old_pages);
         }
         if new_active > self.active_len {
@@ -370,6 +379,13 @@ impl LinearMemory {
                 return Err("mprotect RW failed on LinearMemory::grow".to_string());
             }
             self.active_len = new_active;
+            if !self.parent.is_null() {
+                unsafe {
+                    (*self.parent).base = self.base;
+                    (*self.parent).active_len = self.active_len;
+                    (*self.parent).reserved_len = self.reserved_len;
+                }
+            }
         }
         Ok(old_pages)
     }
@@ -385,13 +401,15 @@ impl LinearMemory {
 
 impl LinearMemory {
     /// Creates a non-owning shared alias to the same mmap backing buffer.
-    pub unsafe fn shallow_alias(&self) -> Self {
+    pub unsafe fn shallow_alias(parent: *mut Self) -> Self {
+        let p = &*parent;
         Self {
-            base: self.base,
-            active_len: self.active_len,
-            reserved_len: self.reserved_len,
-            max_pages: self.max_pages,
+            base: p.base,
+            active_len: p.active_len,
+            reserved_len: p.reserved_len,
+            max_pages: p.max_pages,
             _va: None,
+            parent,
         }
     }
 }
