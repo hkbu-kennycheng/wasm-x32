@@ -236,6 +236,7 @@ pub struct ModuleInfo {
     pub types: Vec<FuncType>,
     pub gc_types: Vec<GcTypeDef>,
     pub type_supers: Vec<Option<u32>>,
+    pub type_hashes: Vec<u64>,
     pub imports: Vec<ImportDecl>,
     pub num_imported_funcs: u32,
     pub num_imported_tags: u32,
@@ -635,6 +636,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
         types: Vec::new(),
         gc_types: Vec::new(),
         type_supers: Vec::new(),
+        type_hashes: Vec::new(),
         imports: Vec::new(),
         num_imported_funcs: 0,
         num_imported_tags: 0,
@@ -680,19 +682,71 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
             }
             1 => {
                 // Type section (Wasm 2.0 func + Wasm 3.0 GC struct/array/sub/rec)
-                let parse_storage_type = |sr: &mut Reader<'_>| -> Result<StorageType, DecodeError> {
+                #[derive(Clone)]
+                enum CanonRef {
+                    Simple(ValType),
+                    Typed { nullable: bool, heap: i64 },
+                }
+                #[derive(Clone)]
+                enum CanonStorage {
+                    I8,
+                    I16,
+                    Ref(CanonRef),
+                }
+                enum CanonKind {
+                    Func(Vec<CanonRef>, Vec<CanonRef>),
+                    Struct(Vec<(CanonStorage, bool)>),
+                    Array(CanonStorage, bool),
+                }
+                struct RawType {
+                    is_final: bool,
+                    sup: Option<u32>,
+                    kind: CanonKind,
+                }
+                let read_canon_ref = |sr: &mut Reader<'_>| -> Result<(ValType, CanonRef), DecodeError> {
                     let b = sr.read_u8()?;
                     match b {
-                        0x78 => Ok(StorageType::I8),
-                        0x77 => Ok(StorageType::I16),
-                        0x63 | 0x64 => { let _ = sr.read_i64_leb()?; Ok(StorageType::Val(ValType::FuncRef)) }
-                        _ => Ok(StorageType::Val(ValType::from_byte(b)?)),
+                        0x63 | 0x64 => {
+                            let heap = sr.read_i64_leb()?;
+                            let vt = if heap == -17 || heap == -18 || heap == -19 || heap == -20 || heap == -21 || heap == -22 || heap == -15 || heap == -13 {
+                                ValType::ExternRef
+                            } else {
+                                ValType::FuncRef
+                            };
+                            Ok((vt, CanonRef::Typed { nullable: b == 0x63, heap }))
+                        }
+                        _ => {
+                            let vt = ValType::from_byte(b)?;
+                            Ok((vt, CanonRef::Simple(vt)))
+                        }
                     }
                 };
-                let parse_subtype = |sr: &mut Reader<'_>, types: &mut Vec<FuncType>, gc_types: &mut Vec<GcTypeDef>, type_supers: &mut Vec<Option<u32>>, rec_tag: u64| -> Result<(), DecodeError> {
+                let read_canon_storage = |sr: &mut Reader<'_>| -> Result<(StorageType, CanonStorage), DecodeError> {
+                    let b = sr.read_u8()?;
+                    match b {
+                        0x78 => Ok((StorageType::I8, CanonStorage::I8)),
+                        0x77 => Ok((StorageType::I16, CanonStorage::I16)),
+                        0x63 | 0x64 => {
+                            let heap = sr.read_i64_leb()?;
+                            let vt = if heap == -17 || heap == -18 || heap == -19 || heap == -20 || heap == -21 || heap == -22 || heap == -15 || heap == -13 {
+                                ValType::ExternRef
+                            } else {
+                                ValType::FuncRef
+                            };
+                            Ok((StorageType::Val(vt), CanonStorage::Ref(CanonRef::Typed { nullable: b == 0x63, heap })))
+                        }
+                        _ => {
+                            let vt = ValType::from_byte(b)?;
+                            Ok((StorageType::Val(vt), CanonStorage::Ref(CanonRef::Simple(vt))))
+                        }
+                    }
+                };
+                let parse_subtype = |sr: &mut Reader<'_>, types: &mut Vec<FuncType>, gc_types: &mut Vec<GcTypeDef>, type_supers: &mut Vec<Option<u32>>, raw_types: &mut Vec<RawType>, rec_tag: u64| -> Result<(), DecodeError> {
                     let mut tag = sr.read_u8()?;
+                    let mut is_final = true;
                     let mut sup: Option<u32> = None;
                     if tag == 0x50 || tag == 0x4F {
+                        is_final = tag == 0x4F;
                         let n_supers = sr.read_u32_leb()?;
                         for si in 0..n_supers {
                             let s = sr.read_u32_leb()?;
@@ -704,43 +758,61 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         0x60 => {
                             let n_params = sr.read_u32_leb()?;
                             let mut params = Vec::with_capacity(n_params as usize);
+                            let mut c_params = Vec::with_capacity(n_params as usize);
                             for _ in 0..n_params {
-                                params.push(sr.read_val_type()?);
+                                let (vt, cr) = read_canon_ref(sr)?;
+                                params.push(vt);
+                                c_params.push(cr);
                             }
                             let n_results = sr.read_u32_leb()?;
                             let mut results = Vec::with_capacity(n_results as usize);
+                            let mut c_results = Vec::with_capacity(n_results as usize);
                             for _ in 0..n_results {
-                                results.push(sr.read_val_type()?);
+                                let (vt, cr) = read_canon_ref(sr)?;
+                                results.push(vt);
+                                c_results.push(cr);
                             }
                             types.push(FuncType { params, results, rec_group_tag: rec_tag });
-                            gc_types.push(GcTypeDef::Func); type_supers.push(sup);
+                            gc_types.push(GcTypeDef::Func);
+                            type_supers.push(sup);
+                            raw_types.push(RawType { is_final, sup, kind: CanonKind::Func(c_params, c_results) });
                             Ok(())
                         }
                         0x5F => {
                             let n_fields = sr.read_u32_leb()?;
                             let mut fields = Vec::with_capacity(n_fields as usize);
+                            let mut c_fields = Vec::with_capacity(n_fields as usize);
                             for _ in 0..n_fields {
-                                fields.push(parse_storage_type(sr)?);
-                                let _mut = sr.read_u8()?;
+                                let (st, cs) = read_canon_storage(sr)?;
+                                let mut_b = sr.read_u8()?;
+                                fields.push(st);
+                                c_fields.push((cs, mut_b != 0));
                             }
                             types.push(FuncType { params: Vec::new(), results: Vec::new(), rec_group_tag: rec_tag });
-                            gc_types.push(GcTypeDef::Struct(fields)); type_supers.push(sup);
+                            gc_types.push(GcTypeDef::Struct(fields));
+                            type_supers.push(sup);
+                            raw_types.push(RawType { is_final, sup, kind: CanonKind::Struct(c_fields) });
                             Ok(())
                         }
                         0x5E => {
-                            let elem = parse_storage_type(sr)?;
-                            let _mut = sr.read_u8()?;
+                            let (elem, cs) = read_canon_storage(sr)?;
+                            let mut_b = sr.read_u8()?;
                             types.push(FuncType { params: Vec::new(), results: Vec::new(), rec_group_tag: rec_tag });
-                            gc_types.push(GcTypeDef::Array(elem)); type_supers.push(sup);
+                            gc_types.push(GcTypeDef::Array(elem));
+                            type_supers.push(sup);
+                            raw_types.push(RawType { is_final, sup, kind: CanonKind::Array(cs, mut_b != 0) });
                             Ok(())
                         }
                         other => Err(DecodeError::InvalidTypeTag(other)),
                     }
                 };
+                let mut raw_types: Vec<RawType> = Vec::new();
+                let mut rec_groups: Vec<(usize, usize)> = Vec::new();
                 let count = sr.read_u32_leb()?;
                 info.types.reserve(count as usize);
                 for _ in 0..count {
                     let peek = sr.bytes.get(sr.pos).copied().ok_or(DecodeError::UnexpectedEof)?;
+                    let rec_start = raw_types.len();
                     if peek == 0x4E {
                         let _ = sr.read_u8()?;
                         let rec_n = sr.read_u32_leb()?;
@@ -750,12 +822,134 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             } else {
                                 0
                             };
-                            parse_subtype(&mut sr, &mut info.types, &mut info.gc_types, &mut info.type_supers, tag)?;
+                            parse_subtype(&mut sr, &mut info.types, &mut info.gc_types, &mut info.type_supers, &mut raw_types, tag)?;
                         }
+                        rec_groups.push((rec_start, rec_n as usize));
                     } else {
-                        parse_subtype(&mut sr, &mut info.types, &mut info.gc_types, &mut info.type_supers, 0)?;
+                        parse_subtype(&mut sr, &mut info.types, &mut info.gc_types, &mut info.type_supers, &mut raw_types, 0)?;
+                        rec_groups.push((rec_start, 1));
                     }
                 }
+                // Compute canonical ISO-recursive type_hashes
+                let mix_b = |h: &mut u64, b: u8| {
+                    *h ^= b as u64;
+                    *h = h.wrapping_mul(0x100000001b3);
+                };
+                let mix_u64 = |h: &mut u64, v: u64| {
+                    for b in v.to_le_bytes() {
+                        mix_b(h, b);
+                    }
+                };
+                let vt_byte = |v: ValType| -> u8 {
+                    match v {
+                        ValType::I32 => 1,
+                        ValType::I64 => 2,
+                        ValType::F32 => 3,
+                        ValType::F64 => 4,
+                        ValType::V128 => 5,
+                        ValType::FuncRef => 6,
+                        ValType::ExternRef => 7,
+                    }
+                };
+                let hash_ref = |h: &mut u64, cr: &CanonRef, rec_start: usize, rec_n: usize, hashes: &[u64]| {
+                    match cr {
+                        CanonRef::Simple(vt) => mix_b(h, vt_byte(*vt)),
+                        CanonRef::Typed { nullable, heap } => {
+                            mix_b(h, if *nullable { 0x63 } else { 0x64 });
+                            if *heap < 0 {
+                                mix_b(h, 0x01);
+                                mix_u64(h, *heap as u64);
+                            } else {
+                                let hi = *heap as usize;
+                                if hi >= rec_start && hi < rec_start + rec_n {
+                                    mix_b(h, 0x02);
+                                    mix_u64(h, (hi - rec_start) as u64);
+                                } else {
+                                    mix_b(h, 0x03);
+                                    mix_u64(h, hashes.get(hi).copied().unwrap_or(0));
+                                }
+                            }
+                        }
+                    }
+                };
+                let hash_storage = |h: &mut u64, cs: &CanonStorage, rec_start: usize, rec_n: usize, hashes: &[u64]| {
+                    match cs {
+                        CanonStorage::I8 => mix_b(h, 0x78),
+                        CanonStorage::I16 => mix_b(h, 0x77),
+                        CanonStorage::Ref(cr) => hash_ref(h, cr, rec_start, rec_n, hashes),
+                    }
+                };
+                let mut hashes = vec![0u64; raw_types.len()];
+                for (rec_start, rec_n) in rec_groups {
+                    let is_simple_func = if rec_n == 1 {
+                        let rt = &raw_types[rec_start];
+                        if rt.is_final && rt.sup.is_none() {
+                            if let CanonKind::Func(ref ps, ref rs) = rt.kind {
+                                ps.iter().all(|c| matches!(c, CanonRef::Simple(_)))
+                                    && rs.iter().all(|c| matches!(c, CanonRef::Simple(_)))
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if is_simple_func {
+                        hashes[rec_start] = info.types[rec_start].canonical_hash();
+                        continue;
+                    }
+                    let mut group_h: u64 = 0xcbf29ce484222325;
+                    mix_b(&mut group_h, 0x4E);
+                    mix_u64(&mut group_h, rec_n as u64);
+                    for pos in 0..rec_n {
+                        let rt = &raw_types[rec_start + pos];
+                        mix_b(&mut group_h, if rt.is_final { 0x4F } else { 0x50 });
+                        match rt.sup {
+                            None => mix_b(&mut group_h, 0x00),
+                            Some(s) => {
+                                let si = s as usize;
+                                if si >= rec_start && si < rec_start + rec_n {
+                                    mix_b(&mut group_h, 0x01);
+                                    mix_u64(&mut group_h, (si - rec_start) as u64);
+                                } else {
+                                    mix_b(&mut group_h, 0x02);
+                                    mix_u64(&mut group_h, hashes.get(si).copied().unwrap_or(0));
+                                }
+                            }
+                        }
+                        match &rt.kind {
+                            CanonKind::Func(ps, rs) => {
+                                mix_b(&mut group_h, 0x60);
+                                mix_u64(&mut group_h, ps.len() as u64);
+                                for p in ps { hash_ref(&mut group_h, p, rec_start, rec_n, &hashes); }
+                                mix_u64(&mut group_h, rs.len() as u64);
+                                for r in rs { hash_ref(&mut group_h, r, rec_start, rec_n, &hashes); }
+                            }
+                            CanonKind::Struct(fs) => {
+                                mix_b(&mut group_h, 0x5F);
+                                mix_u64(&mut group_h, fs.len() as u64);
+                                for (cs, m) in fs {
+                                    hash_storage(&mut group_h, cs, rec_start, rec_n, &hashes);
+                                    mix_b(&mut group_h, *m as u8);
+                                }
+                            }
+                            CanonKind::Array(cs, m) => {
+                                mix_b(&mut group_h, 0x5E);
+                                hash_storage(&mut group_h, cs, rec_start, rec_n, &hashes);
+                                mix_b(&mut group_h, *m as u8);
+                            }
+                        }
+                    }
+                    for pos in 0..rec_n {
+                        let mut th = group_h;
+                        mix_u64(&mut th, pos as u64);
+                        if th == 0 { th = 1; }
+                        hashes[rec_start + pos] = th;
+                    }
+                }
+                info.type_hashes = hashes;
             }
             2 => {
                 // Import section

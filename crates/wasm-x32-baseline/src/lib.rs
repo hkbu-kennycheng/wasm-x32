@@ -1376,7 +1376,7 @@ pub fn compile_function(
                 {
                     return Err(format!("unsupported call_indirect signature type {}", type_idx));
                 }
-                let type_hash = callee_ty.canonical_hash();
+                let type_hash = module.type_hashes.get(type_idx as usize).copied().unwrap_or_else(|| callee_ty.canonical_hash());
                 indirect_type_hashes.push(type_hash);
                 a.pop(Gpr::Rcx); // elem_idx
                 a.mov_ri64(Gpr::Rdx, type_hash);
@@ -1437,7 +1437,7 @@ pub fn compile_function(
                 {
                     return Err(format!("unsupported return_call_indirect signature type {}", type_idx));
                 }
-                let type_hash = callee_ty.canonical_hash();
+                let type_hash = module.type_hashes.get(type_idx as usize).copied().unwrap_or_else(|| callee_ty.canonical_hash());
                 indirect_type_hashes.push(type_hash);
                 a.pop(Gpr::Rcx); // elem_idx
                 a.mov_ri64(Gpr::Rdx, type_hash);
@@ -1503,7 +1503,8 @@ pub fn compile_function(
                 {
                     return Err(format!("unsupported call_ref signature type {}", type_idx));
                 }
-                indirect_type_hashes.push(callee_ty.canonical_hash());
+                let type_hash = module.type_hashes.get(type_idx as usize).copied().unwrap_or_else(|| callee_ty.canonical_hash());
+                indirect_type_hashes.push(type_hash);
                 a.pop(Gpr::R10); // func_idx (-1 if null)
                 a.cmp_ri32(Gpr::R10, -1);
                 a.jcc(Cond::E, trap_indirect);

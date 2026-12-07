@@ -2232,7 +2232,22 @@ pub extern "C" fn wasm_x32_resolve_call_indirect(
         return 0;
     }
     let func_idx = raw_ref as u32;
-    if rt.func_type_hashes.get(func_idx as usize).copied() != Some(expected_type_hash) {
+    let mut matched = rt.func_type_hashes.get(func_idx as usize).copied() == Some(expected_type_hash);
+    if !matched {
+        if let Some(mut ti) = rt.func_type_indices.get(func_idx as usize).copied() {
+            for _ in 0..64 {
+                if rt.type_hashes.get(ti as usize).copied() == Some(expected_type_hash) {
+                    matched = true;
+                    break;
+                }
+                match rt.type_supers.get(ti as usize).copied().flatten() {
+                    Some(sup) => ti = sup,
+                    None => break,
+                }
+            }
+        }
+    }
+    if !matched {
         return 0;
     }
     if rt.func_refs.is_null() {

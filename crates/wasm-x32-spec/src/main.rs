@@ -37,7 +37,7 @@ fn resolve_ref_type(module: &ModuleInfo, rt: Option<wasm_x32_frontend::RefTypeIn
     if r.heap >= 0 {
         let ti = r.heap as usize;
         let is_func = matches!(module.gc_types.get(ti), Some(wasm_x32_frontend::GcTypeDef::Func));
-        let h = module.types.get(ti).map(|ft| ft.canonical_hash()).unwrap_or(0);
+        let h = module.type_hashes.get(ti).copied().unwrap_or_else(|| module.types.get(ti).map(|ft| ft.canonical_hash()).unwrap_or(0));
         Some(ResolvedRefType { nullable: r.nullable, heap: 0, type_hash: h, is_func_concrete: is_func })
     } else {
         Some(ResolvedRefType { nullable: r.nullable, heap: r.heap, type_hash: 0, is_func_concrete: false })
@@ -78,7 +78,7 @@ struct RegisteredGlobal {
 
 #[derive(Default)]
 struct RegisteredEnv {
-    funcs: HashMap<(String, String), (usize, u64)>,
+    funcs: HashMap<(String, String), (usize, Vec<u64>)>,
     globals: HashMap<(String, String), RegisteredGlobal>,
     memories: HashMap<(String, String), (u32, Option<u32>, bool, *mut LinearMemory)>,
     tables: HashMap<(String, String), (u32, Option<u32>, bool, Option<ResolvedRefType>, *mut Vec<i64>)>,
@@ -122,16 +122,17 @@ impl SpecInstance {
             let key = (module.name(imp.module).to_string(), module.name(imp.field).to_string());
             match imp.kind {
                 ImportKind::Func(ti) => {
-                    let Some(&(ptr, hash)) = env.funcs.get(&key) else {
+                    let Some((ptr, super_hashes)) = env.funcs.get(&key) else {
                         return Err(format!("unresolved func import {:?}.{:?}", key.0, key.1));
                     };
                     let Some(ft) = module.types.get(ti.0 as usize) else {
                         return Err("invalid import type".into());
                     };
-                    if ft.canonical_hash() != hash || ptr == 0 {
-                        return Err("import type mismatch or uncompiled".into());
+                    let req_hash = module.type_hashes.get(ti.0 as usize).copied().unwrap_or_else(|| ft.canonical_hash());
+                    if !super_hashes.contains(&req_hash) || *ptr == 0 {
+                        return Err("incompatible import type".into());
                     }
-                    imported_func_ptrs.push(ptr);
+                    imported_func_ptrs.push(*ptr);
                 }
                 ImportKind::Global { val_type, ref_type, mutable } => {
                     let Some(rg) = env.globals.get(&key) else {
@@ -405,7 +406,10 @@ impl SpecInstance {
             }
         }
         for fi in 0..base_funcs {
-            if let Some(ft) = module.func_type_of(FuncIdx(fi as u32)) {
+            let ti = func_type_indices[fi] as usize;
+            if let Some(&h) = module.type_hashes.get(ti) {
+                func_type_hashes[fi] = h;
+            } else if let Some(ft) = module.func_type_of(FuncIdx(fi as u32)) {
                 func_type_hashes[fi] = ft.canonical_hash();
             }
         }
@@ -417,41 +421,7 @@ impl SpecInstance {
             .map(|&(_, max, _)| max)
             .chain(module.tables.iter().map(|t| t.max))
             .collect();
-        let mut type_hashes: Vec<u64> = Vec::with_capacity(module.types.len());
-        for (ti, ft) in module.types.iter().enumerate() {
-            let h = match module.gc_types.get(ti) {
-                Some(wasm_x32_frontend::GcTypeDef::Func) => ft.canonical_hash(),
-                Some(wasm_x32_frontend::GcTypeDef::Struct(fields)) => {
-                    let mut h: u64 = 0x5354_5255_4354_0001 ^ ft.rec_group_tag;
-                    if let Some(sup) = module.type_supers.get(ti).copied().flatten() {
-                        h = h.wrapping_mul(0x100000001b3) ^ type_hashes.get(sup as usize).copied().unwrap_or(0);
-                    }
-                    for &f in fields {
-                        let tag: u64 = match f {
-                            wasm_x32_frontend::StorageType::I8 => 101,
-                            wasm_x32_frontend::StorageType::I16 => 102,
-                            wasm_x32_frontend::StorageType::Val(v) => v as u64 + 1,
-                        };
-                        h = (h ^ tag).wrapping_mul(0x100000001b3);
-                    }
-                    h | 1
-                }
-                Some(wasm_x32_frontend::GcTypeDef::Array(elem)) => {
-                    let mut h: u64 = 0x4152_5241_5900_0001 ^ ft.rec_group_tag;
-                    if let Some(sup) = module.type_supers.get(ti).copied().flatten() {
-                        h = h.wrapping_mul(0x100000001b3) ^ type_hashes.get(sup as usize).copied().unwrap_or(0);
-                    }
-                    let tag: u64 = match elem {
-                        wasm_x32_frontend::StorageType::I8 => 101,
-                        wasm_x32_frontend::StorageType::I16 => 102,
-                        wasm_x32_frontend::StorageType::Val(v) => *v as u64 + 1,
-                    };
-                    ((h ^ tag).wrapping_mul(0x100000001b3)) | 1
-                }
-                None => 0,
-            };
-            type_hashes.push(h);
-        }
+        let type_hashes: Vec<u64> = module.type_hashes.clone();
         let mut elem_segs_rt: Vec<Vec<i64>> = Vec::with_capacity(module.elem_segments.len());
         let mut active_elems: Vec<(usize, usize, Vec<i64>)> = Vec::new();
         for es in &module.elem_segments {
@@ -910,14 +880,65 @@ fn run_wast_file(path: &Path) -> FileStats {
         stats.skipped += 1;
         return stats;
     };
+    let mut owned_src: Option<String> = None;
     let buf = match ParseBuffer::new(&src) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("PARSEBUF FAIL {}: {}", path.display(), e);
-            stats.skipped += 1;
-            return stats;
+            let msg = e.to_string();
+            if msg.contains("confusing unicode") {
+                let mut escaped = String::with_capacity(src.len() + 64);
+                let mut in_str = false;
+                let mut prev_bs = false;
+                for ch in src.chars() {
+                    if in_str {
+                        if prev_bs {
+                            escaped.push(ch);
+                            prev_bs = false;
+                            continue;
+                        }
+                        if ch == '\\' {
+                            escaped.push(ch);
+                            prev_bs = true;
+                            continue;
+                        }
+                        if ch == '"' {
+                            in_str = false;
+                            escaped.push(ch);
+                            continue;
+                        }
+                        let u = ch as u32;
+                        if matches!(u, 0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069) {
+                            let mut utf8 = [0u8; 4];
+                            for &b in ch.encode_utf8(&mut utf8).as_bytes() {
+                                escaped.push_str(&format!("\\{:02x}", b));
+                            }
+                            continue;
+                        }
+                        escaped.push(ch);
+                    } else {
+                        if ch == '"' {
+                            in_str = true;
+                        }
+                        escaped.push(ch);
+                    }
+                }
+                owned_src = Some(escaped);
+                match ParseBuffer::new(owned_src.as_deref().unwrap()) {
+                    Ok(b) => b,
+                    Err(e2) => {
+                        eprintln!("PARSEBUF FAIL {}: {}", path.display(), e2);
+                        stats.skipped += 1;
+                        return stats;
+                    }
+                }
+            } else {
+                eprintln!("PARSEBUF FAIL {}: {}", path.display(), e);
+                stats.skipped += 1;
+                return stats;
+            }
         }
     };
+    let src_ref: &str = owned_src.as_deref().unwrap_or(&src);
     let wast = match parser::parse::<Wast>(&buf) {
         Ok(w) => w,
         Err(e) => {
@@ -948,7 +969,7 @@ fn run_wast_file(path: &Path) -> FileStats {
         ];
         for (fname, params) in specs {
             let h = FuncType { params, results: vec![], rec_group_tag: 0 }.canonical_hash();
-            env.funcs.insert(("spectest".to_string(), fname.to_string()), (p, h));
+            env.funcs.insert(("spectest".to_string(), fname.to_string()), (p, vec![h]));
         }
         let mk_g = |val_type, lo| RegisteredGlobal {
             val_type, ref_type: None, mutable: false, lo, hi: 0, live_ptr: core::ptr::null(), foreign_func: None,
@@ -1055,7 +1076,21 @@ fn run_wast_file(path: &Path) -> FileStats {
                                 } else {
                                     raw_ptr
                                 };
-                                env.funcs.insert((name.to_string(), exp_name.clone()), (ptr, hash));
+                                let mut super_hashes = vec![hash];
+                                if let Some(mut ti) = kept._tables.func_type_indices.get(fi.0 as usize).copied() {
+                                    for _ in 0..64 {
+                                        if let Some(&th) = kept._tables.type_hashes.get(ti as usize) {
+                                            if !super_hashes.contains(&th) {
+                                                super_hashes.push(th);
+                                            }
+                                        }
+                                        match kept._tables.type_supers.get(ti as usize).copied().flatten() {
+                                            Some(sup) => ti = sup,
+                                            None => break,
+                                        }
+                                    }
+                                }
+                                env.funcs.insert((name.to_string(), exp_name.clone()), (ptr, super_hashes));
                             }
                         }
                     }
@@ -1232,7 +1267,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                                         Some(Ok(())) => { stats.passed += 1; continue; }
                                         None => { stats.skipped += 1; continue; }
                                         Some(Err(e)) => {
-                                            let (line, _) = span.linecol_in(&src);
+                                            let (line, _) = span.linecol_in(src_ref);
                                             stats.failed += 1;
                                             if stats.failures.len() < 10 {
                                                 stats.failures.push(format!("line {}: get \"{}\": {}", line + 1, gname, e));
@@ -1267,7 +1302,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         stats.skipped += 1;
                     }
                     InvokeOutcome::Trap(t) => {
-                        let (line, _) = span.linecol_in(&src);
+                        let (line, _) = span.linecol_in(src_ref);
                         stats.failed += 1;
                         if stats.failures.len() < 10 {
                             stats.failures.push(format!(
@@ -1292,7 +1327,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                                 }
                             }
                             if let Some(e) = first_err {
-                                let (line, _) = span.linecol_in(&src);
+                                let (line, _) = span.linecol_in(src_ref);
                                 stats.failed += 1;
                                 if stats.failures.len() < 10 {
                                     stats.failures.push(format!(
@@ -1317,7 +1352,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                                 None => stats.skipped += 1,
                                 Some(Ok(())) => stats.passed += 1,
                                 Some(Err(msg)) => {
-                                    let (line, _) = span.linecol_in(&src);
+                                    let (line, _) = span.linecol_in(src_ref);
                                     stats.failed += 1;
                                     if stats.failures.len() < 10 {
                                         stats.failures.push(format!(
@@ -1339,7 +1374,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                                 None => stats.skipped += 1,
                                 Some(Ok(())) => stats.passed += 1,
                                 Some(Err(msg)) => {
-                                    let (line, _) = span.linecol_in(&src);
+                                    let (line, _) = span.linecol_in(src_ref);
                                     stats.failed += 1;
                                     if stats.failures.len() < 10 {
                                         stats.failures.push(format!(
@@ -1396,7 +1431,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                     }
                     InvokeOutcome::Trap(_) => stats.passed += 1,
                     InvokeOutcome::OkV128(_) | InvokeOutcome::OkMulti(_) => {
-                        let (line, _) = span.linecol_in(&src);
+                        let (line, _) = span.linecol_in(src_ref);
                         stats.failed += 1;
                         if stats.failures.len() < 10 {
                             stats.failures.push(format!(
@@ -1408,7 +1443,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         }
                     }
                     InvokeOutcome::Ok(val, _) => {
-                        let (line, _) = span.linecol_in(&src);
+                        let (line, _) = span.linecol_in(src_ref);
                         stats.failed += 1;
                         if stats.failures.len() < 10 {
                             stats.failures.push(format!(
@@ -1431,7 +1466,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         if validator.validate_all(&bytes).is_err() {
                             stats.passed += 1;
                         } else {
-                            let (line, _) = span.linecol_in(&src);
+                            let (line, _) = span.linecol_in(src_ref);
                             stats.failed += 1;
                             if stats.failures.len() < 10 {
                                 stats.failures.push(format!(
@@ -1455,11 +1490,11 @@ fn run_wast_file(path: &Path) -> FileStats {
                             stats.passed += 1;
                         } else if is_quote_wat {
                             // WAT text-syntax rule accepted by wast parser (not a binary validation failure)
-                            let (line, _) = span.linecol_in(&src);
+                            let (line, _) = span.linecol_in(src_ref);
                             eprintln!("QUOTE_SKIP {}:{} ({})", path.file_name().unwrap().to_string_lossy(), line + 1, message);
                             stats.skipped += 1;
                         } else {
-                            let (line, _) = span.linecol_in(&src);
+                            let (line, _) = span.linecol_in(src_ref);
                             stats.failed += 1;
                             if stats.failures.len() < 10 {
                                 stats.failures.push(format!(
@@ -1501,7 +1536,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         stats.passed += 1;
                     }
                     InvokeOutcome::Trap(other) => {
-                        let (line, _) = span.linecol_in(&src);
+                        let (line, _) = span.linecol_in(src_ref);
                         stats.failed += 1;
                         if stats.failures.len() < 10 {
                             stats.failures.push(format!(
@@ -1513,7 +1548,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         }
                     }
                     InvokeOutcome::Ok(val, _) => {
-                        let (line, _) = span.linecol_in(&src);
+                        let (line, _) = span.linecol_in(src_ref);
                         stats.failed += 1;
                         if stats.failures.len() < 10 {
                             stats.failures.push(format!(
@@ -1525,7 +1560,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         }
                     }
                     InvokeOutcome::OkV128(_) | InvokeOutcome::OkMulti(_) => {
-                        let (line, _) = span.linecol_in(&src);
+                        let (line, _) = span.linecol_in(src_ref);
                         stats.failed += 1;
                         if stats.failures.len() < 10 {
                             stats.failures.push(format!(
