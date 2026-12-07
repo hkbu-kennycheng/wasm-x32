@@ -138,6 +138,7 @@ pub enum ConstOp {
     I64Add,
     I64Sub,
     I64Mul,
+    RefI31,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -786,16 +787,38 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                     let elem_type = 0x70u8;
                     let (min, max, is_table64) = sr.read_limits_ex()?;
                     let init_expr = if has_init {
-                        let op = sr.read_u8()?;
-                        let expr = match op {
-                            0xD0 => { let _ = sr.read_i64_leb()?; GlobalInitExpr::Val(-1i64) }
-                            0xD2 => GlobalInitExpr::Val(sr.read_u32_leb()? as i64),
-                            0x23 => GlobalInitExpr::GlobalRef(sr.read_u32_leb()?),
-                            other => return Err(DecodeError::InvalidTypeTag(other)),
-                        };
-                        let end_op = sr.read_u8()?;
-                        if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
-                        Some(expr)
+                        let mut ops: Vec<ConstOp> = Vec::new();
+                        let mut simple: Option<GlobalInitExpr> = None;
+                        let mut has_ext = false;
+                        loop {
+                            let op = sr.read_u8()?;
+                            match op {
+                                0x0B => break,
+                                0x41 => { ops.push(ConstOp::I32(sr.read_i64_leb()? as i32)); }
+                                0xD0 => { let _ = sr.read_i64_leb()?; simple = Some(GlobalInitExpr::Val(-1i64)); }
+                                0xD2 => { simple = Some(GlobalInitExpr::Val(sr.read_u32_leb()? as i64)); }
+                                0x23 => {
+                                    let gi = sr.read_u32_leb()?;
+                                    ops.push(ConstOp::GlobalGet(gi));
+                                    simple = Some(GlobalInitExpr::GlobalRef(gi));
+                                }
+                                0xFB => {
+                                    let sub = sr.read_u32_leb()?;
+                                    if sub == 28 {
+                                        has_ext = true;
+                                        ops.push(ConstOp::RefI31);
+                                    } else {
+                                        return Err(DecodeError::InvalidTypeTag(0xFB));
+                                    }
+                                }
+                                other => return Err(DecodeError::InvalidTypeTag(other)),
+                            }
+                        }
+                        if has_ext {
+                            Some(GlobalInitExpr::Extended(ops))
+                        } else {
+                            simple
+                        }
                     } else {
                         None
                     };
@@ -922,6 +945,10 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                                         let v = cstack.pop().ok_or(DecodeError::InvalidTypeTag(0xFB))?;
                                         let tagged = (0x4000_0000_0000_0000u64 | ((v as u32 & 0x7FFF_FFFF) as u64)) as i64;
                                         cstack.push(tagged);
+                                        if init_global_ref.is_some() {
+                                            has_ext_arith = true;
+                                        }
+                                        ext_ops.push(ConstOp::RefI31);
                                     }
                                     _ => return Err(DecodeError::InvalidTypeTag(0xFB)),
                                 }

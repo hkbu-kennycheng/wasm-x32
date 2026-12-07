@@ -164,7 +164,12 @@ impl SpecInstance {
                         (Some(_), None) => false,
                         (Some(rm), Some(em)) => em <= rm,
                     };
-                    if is64 != plan.is_memory64 || emin < plan.min_pages || !max_ok {
+                    let live_min = if !mptr.is_null() {
+                        unsafe { ((*mptr).len() / 65536) as u32 }
+                    } else {
+                        emin
+                    };
+                    if is64 != plan.is_memory64 || live_min < plan.min_pages || !max_ok {
                         return Err("import memory limits mismatch".into());
                     }
                     imported_mems.push((emin, emax, mptr));
@@ -183,7 +188,12 @@ impl SpecInstance {
                         (Some(e), Some(r)) => e == r,
                         (None, _) | (_, None) => true,
                     };
-                    if !rt_ok || is64 != is_table64 || emin < min || !max_ok {
+                    let live_min = if !tptr.is_null() {
+                        unsafe { (&*tptr).len() as u32 }
+                    } else {
+                        emin
+                    };
+                    if !rt_ok || is64 != is_table64 || live_min < min || !max_ok {
                         return Err("import table limits mismatch".into());
                     }
                     imported_tables.push((emin, emax, tptr));
@@ -266,6 +276,7 @@ impl SpecInstance {
                             ConstOp::I64Add => { let b = st.pop().unwrap_or(0); let a = st.pop().unwrap_or(0); st.push(a.wrapping_add(b)); }
                             ConstOp::I64Sub => { let b = st.pop().unwrap_or(0); let a = st.pop().unwrap_or(0); st.push(a.wrapping_sub(b)); }
                             ConstOp::I64Mul => { let b = st.pop().unwrap_or(0); let a = st.pop().unwrap_or(0); st.push(a.wrapping_mul(b)); }
+                            ConstOp::RefI31 => { let v = st.pop().unwrap_or(0) as u32; st.push((0x4000_0000_0000_0000u64 | ((v & 0x7FFF_FFFF) as u64)) as i64); }
                         }
                     }
                     Some(st.last().copied().unwrap_or(0))
@@ -647,10 +658,10 @@ impl SpecInstance {
             self.vmctx.mem0_base = m0.base_ptr() as usize;
             self.vmctx.mem0_len = m0.len();
         }
-        let entry_ptr = match self.compiled.get(&func_idx.0) {
-            Some(Ok(cf)) => cf.code.entry_ptr(),
-            _ => return InvokeOutcome::Skipped,
-        };
+        let entry_ptr = self._func_refs.get(func_idx.0 as usize).copied().unwrap_or(0);
+        if entry_ptr == 0 {
+            return InvokeOutcome::Skipped;
+        }
 
         let result_ty = ftype.results.first().copied();
         if result_ty == Some(ValType::V128) {
