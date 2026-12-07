@@ -791,13 +791,17 @@ fn run_wast_file(path: &Path) -> FileStats {
                         for exp in &kept.module.exports {
                             match exp.kind {
                                 ExportKind::Memory(mi) => {
-                                    if let Some(m) = kept.module.memories.get(mi.0 as usize) {
-                                        env.memories.insert((name.to_string(), kept.module.name(exp.name).to_string()), (m.min_pages, m.max_pages));
+                                    if kept.module.bodies.is_empty() && kept.module.data_segments.is_empty() {
+                                        if let Some(m) = kept.module.memories.get(mi.0 as usize) {
+                                            env.memories.insert((name.to_string(), kept.module.name(exp.name).to_string()), (m.min_pages, m.max_pages));
+                                        }
                                     }
                                 }
                                 ExportKind::Table(ti) => {
-                                    if let Some(t) = kept.module.tables.get(ti.0 as usize) {
-                                        env.tables.insert((name.to_string(), kept.module.name(exp.name).to_string()), (t.min, t.max));
+                                    if kept.module.bodies.is_empty() && kept.module.elem_segments.is_empty() {
+                                        if let Some(t) = kept.module.tables.get(ti.0 as usize) {
+                                            env.tables.insert((name.to_string(), kept.module.name(exp.name).to_string()), (t.min, t.max));
+                                        }
                                     }
                                 }
                                 ExportKind::Tag(tag_idx) => {
