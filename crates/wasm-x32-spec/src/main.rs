@@ -1088,7 +1088,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         }
                         stats.skipped += 1;
                     }
-                    InvokeOutcome::Trap(wasm_x32_runtime::TrapCode::UncaughtException) => {
+                    InvokeOutcome::Trap(ref msg) if msg.contains("UncaughtException") => {
                         stats.passed += 1;
                     }
                     InvokeOutcome::Trap(other) => {
