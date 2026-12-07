@@ -124,6 +124,13 @@ fn trunc_sat_f64_u(f: f64) -> u32 {
 // --- Dispatchers by SIMD opcode (0xFD <op>) ---
 
 pub extern "C" fn simd_unop(op: u32, a_ptr: *const u8, out_ptr: *mut u8) {
+    let op = match op {
+        257 => 248,
+        258 => 249,
+        259 => 252,
+        260 => 253,
+        other => other,
+    };
     let a = unsafe { read16(a_ptr) };
     let mut out = [0u8; 16];
     match op {
@@ -277,10 +284,28 @@ pub extern "C" fn simd_unop(op: u32, a_ptr: *const u8, out_ptr: *mut u8) {
 }
 
 pub extern "C" fn simd_binop(op: u32, a_ptr: *const u8, b_ptr: *const u8, out_ptr: *mut u8) {
+    let op = match op {
+        256 => 14,
+        269 => 234,
+        270 => 235,
+        271 => 246,
+        272 => 247,
+        273 => 130,
+        other => other,
+    };
     let a = unsafe { read16(a_ptr) };
     let b = unsafe { read16(b_ptr) };
     let mut out = [0u8; 16];
     match op {
+        // i16x8.relaxed_dot_i8x16_i7x16_s (274)
+        274 => {
+            for i in 0..8 {
+                let p0 = (a[2 * i] as i8 as i16) * (b[2 * i] as i8 as i16);
+                let p1 = (a[2 * i + 1] as i8 as i16) * (b[2 * i + 1] as i8 as i16);
+                let sum = p0.saturating_add(p1);
+                out[2 * i..2 * i + 2].copy_from_slice(&sum.to_le_bytes());
+            }
+        }
         // i8x16.swizzle
         14 => {
             for i in 0..16 {
@@ -589,6 +614,45 @@ pub extern "C" fn simd_replace_lane(op: u32, lane: u32, val: u64, ptr: *mut u8) 
     unsafe { write16(ptr, a); }
 }
 
+pub extern "C" fn simd_ternary(op: u32, a_ptr: *mut u8, b_ptr: *const u8, c_ptr: *const u8) {
+    let a = unsafe { read16(a_ptr) };
+    let b = unsafe { read16(b_ptr) };
+    let c = unsafe { read16(c_ptr) };
+    let mut out = [0u8; 16];
+    match op {
+        261 | 262 => {
+            for i in 0..4 {
+                let af = f32::from_bits(u32::from_le_bytes(a[4*i..4*i+4].try_into().unwrap()));
+                let bf = f32::from_bits(u32::from_le_bytes(b[4*i..4*i+4].try_into().unwrap()));
+                let cf = f32::from_bits(u32::from_le_bytes(c[4*i..4*i+4].try_into().unwrap()));
+                let r = if op == 261 { af * bf + cf } else { -(af * bf) + cf };
+                out[4*i..4*i+4].copy_from_slice(&f32_canon_nan(r).to_bits().to_le_bytes());
+            }
+        }
+        263 | 264 => {
+            for i in 0..2 {
+                let af = f64::from_bits(u64::from_le_bytes(a[8*i..8*i+8].try_into().unwrap()));
+                let bf = f64::from_bits(u64::from_le_bytes(b[8*i..8*i+8].try_into().unwrap()));
+                let cf = f64::from_bits(u64::from_le_bytes(c[8*i..8*i+8].try_into().unwrap()));
+                let r = if op == 263 { af * bf + cf } else { -(af * bf) + cf };
+                out[8*i..8*i+8].copy_from_slice(&f64_canon_nan(r).to_bits().to_le_bytes());
+            }
+        }
+        275 => {
+            for i in 0..4 {
+                let mut acc = i32::from_le_bytes(c[4*i..4*i+4].try_into().unwrap());
+                for k in 0..4 {
+                    let prod = (a[4*i + k] as i8 as i32) * (b[4*i + k] as i8 as i32);
+                    acc = acc.wrapping_add(prod);
+                }
+                out[4*i..4*i+4].copy_from_slice(&acc.to_le_bytes());
+            }
+        }
+        _ => {}
+    }
+    unsafe { write16(a_ptr, out); }
+}
+
 pub extern "C" fn simd_bitselect(a_ptr: *mut u8, b_ptr: *const u8, c_ptr: *const u8) {
     let a = unsafe { read16(a_ptr) };
     let b = unsafe { read16(b_ptr) };
@@ -683,7 +747,7 @@ pub fn is_supported_unop(op: u32) -> bool {
         77 | 94 | 95 | 96 | 97 | 98
         | 103..=106 | 116 | 117 | 122 | 124..=129 | 135..=138 | 148
         | 160 | 161 | 167..=170 | 192 | 193 | 199..=202
-        | 224 | 225 | 227 | 236 | 237 | 239 | 248..=255
+        | 224 | 225 | 227 | 236 | 237 | 239 | 248..=255 | 257..=260
     )
 }
 
@@ -695,7 +759,7 @@ pub fn is_supported_binop(op: u32) -> bool {
         | 130 | 133 | 134 | 142..=147 | 149..=153 | 155..=159
         | 174 | 177 | 181..=186 | 188..=191
         | 206 | 209 | 213..=223
-        | 228..=235 | 240..=247
+        | 228..=235 | 240..=247 | 256 | 269..=274
     )
 }
 

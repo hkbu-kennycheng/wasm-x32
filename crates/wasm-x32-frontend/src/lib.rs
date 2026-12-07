@@ -1142,6 +1142,28 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             data_len: dlen as u32,
                             is_passive: true,
                         });
+                    } else if mode == 2 {
+                        let mem_idx = MemIdx(sr.read_u32_leb()?);
+                        let op = sr.read_u8()?;
+                        let offset: u64 = match op {
+                            0x41 => (sr.read_i64_leb()? as u32) as u64,
+                            0x42 => sr.read_i64_leb()? as u64,
+                            _ => return Err(DecodeError::InvalidTypeTag(op)),
+                        };
+                        let end_op = sr.read_u8()?;
+                        if end_op != 0x0B {
+                            return Err(DecodeError::InvalidTypeTag(end_op));
+                        }
+                        let dlen = sr.read_u32_leb()? as usize;
+                        let doff = sec_start + sr.pos;
+                        let _ = sr.read_bytes(dlen)?;
+                        info.data_segments.push(DataSegment {
+                            mem_idx,
+                            offset,
+                            data_offset: doff as u32,
+                            data_len: dlen as u32,
+                            is_passive: false,
+                        });
                     } else {
                         return Err(DecodeError::InvalidLimitsFlag(mode as u8));
                     }

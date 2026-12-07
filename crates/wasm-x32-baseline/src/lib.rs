@@ -926,7 +926,7 @@ pub fn compile_function(
                         0..=11 | 92 | 93 => { let _ = r.read_u32_leb()?; let _ = read_mem_offset(&mut r)?; }
                         84..=91 => { let _ = r.read_u32_leb()?; let _ = read_mem_offset(&mut r)?; let _ = r.read_u8()?; }
                         12 | 13 => { let _ = r.read_bytes(16)?; }
-                        15..=20 | 82 => {}
+                        15..=20 | 82 | 261..=268 | 275 => {}
                         21..=34 => { let _ = r.read_u8()?; }
                         op if simd::is_supported_unop(op) || simd::is_supported_binop(op) || simd::is_supported_shift(op) || simd::is_supported_v128_to_i32(op) => {}
                         other => return Err(format!("unsupported simd128 opcode 0xFD {}", other)),
@@ -3483,8 +3483,25 @@ pub fn compile_function(
                         prev_was_v128 = last_was_v128;
                         last_was_v128 = true;
                     }
-                    82 => {
-                        // v128.bitselect: c at [rsp], b at [rsp+16], a at [rsp+32]
+                    261..=264 | 275 => {
+                        // Relaxed SIMD ternary ops: c at [rsp], b at [rsp+16], a at [rsp+32]
+                        a.mov_ri32(Gpr::Rdi, simd_op as i32);
+                        a.mov_rr64(Gpr::Rsi, Gpr::Rsp);
+                        a.add_ri64(Gpr::Rsi, 32);
+                        a.mov_rr64(Gpr::Rdx, Gpr::Rsp);
+                        a.add_ri64(Gpr::Rdx, 16);
+                        a.mov_rr64(Gpr::Rcx, Gpr::Rsp);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(simd::simd_ternary as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        a.add_ri64(Gpr::Rsp, 32);
+                        stack_height = stack_height.saturating_sub(4);
+                        prev_was_v128 = last_was_v128;
+                        last_was_v128 = true;
+                    }
+                    82 | 265..=268 => {
+                        // v128.bitselect / relaxed_laneselect: c at [rsp], b at [rsp+16], a at [rsp+32]
                         a.mov_rr64(Gpr::Rdi, Gpr::Rsp);
                         a.add_ri64(Gpr::Rdi, 32);
                         a.mov_rr64(Gpr::Rsi, Gpr::Rsp);

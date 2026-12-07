@@ -611,12 +611,42 @@ fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
                 Some(Err("expected non-null reference, got null".into()))
             }
         }
+        WastRet::Core(WastRetCore::Either(alts)) => {
+            let mut any_supported = false;
+            for alt in alts {
+                match check_result(actual, &WastRet::Core(alt.clone())) {
+                    Some(Ok(())) => return Some(Ok(())),
+                    Some(Err(_)) => any_supported = true,
+                    None => {}
+                }
+            }
+            if any_supported {
+                Some(Err(format!("value {} did not match any Either alternative", actual)))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
 
 
 fn check_v128_result(actual: [u8; 16], ret: &WastRet<'_>) -> Option<Result<(), String>> {
+    if let WastRet::Core(WastRetCore::Either(alts)) = ret {
+        let mut any_supported = false;
+        for alt in alts {
+            match check_v128_result(actual, &WastRet::Core(alt.clone())) {
+                Some(Ok(())) => return Some(Ok(())),
+                Some(Err(_)) => any_supported = true,
+                None => {}
+            }
+        }
+        return if any_supported {
+            Some(Err(format!("v128 {:02x?} did not match any Either alternative", actual)))
+        } else {
+            None
+        };
+    }
     let WastRet::Core(WastRetCore::V128(pat)) = ret else {
         return None;
     };
