@@ -1315,7 +1315,6 @@ fn run_wast_file(path: &Path) -> FileStats {
                                     };
                                     match chk {
                                         Some(Ok(())) => { stats.passed += 1; continue; }
-                                        eprintln!("SKIP_LINE_1312 {}", path.file_name().unwrap().to_string_lossy());
                                         None => { stats.skipped += 1; continue; }
                                         Some(Err(e)) => {
                                             let (line, _) = span.linecol_in(src_ref);
@@ -1407,7 +1406,6 @@ fn run_wast_file(path: &Path) -> FileStats {
                             stats.passed += 1;
                         } else {
                             match check_v128_result(bytes, &results[0]) {
-                                eprintln!("SKIP_LINE_1396 {}", path.file_name().unwrap().to_string_lossy());
                                 None => stats.skipped += 1,
                                 Some(Ok(())) => stats.passed += 1,
                                 Some(Err(msg)) => {
@@ -1430,7 +1428,6 @@ fn run_wast_file(path: &Path) -> FileStats {
                             stats.passed += 1;
                         } else {
                             match check_result(val, &results[0]) {
-                                eprintln!("SKIP_LINE_1418 {}", path.file_name().unwrap().to_string_lossy());
                                 None => stats.skipped += 1,
                                 Some(Ok(())) => stats.passed += 1,
                                 Some(Err(msg)) => {
