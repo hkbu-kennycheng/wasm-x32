@@ -11,7 +11,9 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_ptr_width = env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let is_x32 = target_arch == "x86_64" && target_ptr_width == "32";
+    let is_musl = target_env == "musl";
 
     let cxx = env::var("CXX").unwrap_or_else(|_| "g++".to_string());
     let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
@@ -26,6 +28,11 @@ fn main() {
     ];
     if is_x32 {
         base_flags.push("-mx32");
+    }
+    if is_musl {
+        base_flags.push("-U_FORTIFY_SOURCE");
+        base_flags.push("-D_FORTIFY_SOURCE=0");
+        base_flags.push("-fno-stack-protector");
     }
 
     let simdutf_obj = out_dir.join("simdutf.o");
@@ -57,5 +64,7 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=wasm_x32_simdutf_c");
-    println!("cargo:rustc-link-lib=stdc++");
+    if !is_musl {
+        println!("cargo:rustc-link-lib=stdc++");
+    }
 }

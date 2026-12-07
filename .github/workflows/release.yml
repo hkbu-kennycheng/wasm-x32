@@ -21,9 +21,15 @@ jobs:
           - label: linux-x86_64-lp64
             target: x86_64-unknown-linux-gnu
             install_x32: false
+            is_static: false
+          - label: linux-x86_64-static-musl
+            target: x86_64-unknown-linux-musl
+            install_x32: false
+            is_static: true
           - label: linux-x86_64-x32
             target: x86_64-unknown-linux-gnux32
             install_x32: true
+            is_static: false
     steps:
       - uses: actions/checkout@v4
 
@@ -35,13 +41,36 @@ jobs:
           sudo apt-get install -y --no-install-recommends g++-multilib
           rustup target add x86_64-unknown-linux-gnux32
 
+      - name: Install musl static toolchain
+        if: matrix.is_static
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+
       - name: Build release binaries & Sightglass engine
+        if: ${{ !matrix.is_static }}
         shell: bash
         run: |
           cargo build --release --target ${{ matrix.target }} \
             --bin wasm-x32-cli \
             --bin wasm-x32-spec \
             -p wasm-x32-sightglass
+
+      - name: Build fully static musl binaries
+        if: matrix.is_static
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        shell: bash
+        run: |
+          cargo build --release --target ${{ matrix.target }} \
+            --bin wasm-x32-cli \
+            --bin wasm-x32-spec
+          file "target/${{ matrix.target }}/release/wasm-x32-cli"
+          file "target/${{ matrix.target }}/release/wasm-x32-spec"
+          file "target/${{ matrix.target }}/release/wasm-x32-cli" | grep -q "statically linked"
+          file "target/${{ matrix.target }}/release/wasm-x32-spec" | grep -q "statically linked"
 
       - name: Stage release tarball & SHA-256
         shell: bash
@@ -52,9 +81,12 @@ jobs:
           mkdir -p "dist/${PKG}"
           cp "target/${{ matrix.target }}/release/wasm-x32-cli" "dist/${PKG}/"
           cp "target/${{ matrix.target }}/release/wasm-x32-spec" "dist/${PKG}/"
-          cp "target/${{ matrix.target }}/release/libwasm_x32_sightglass.so" "dist/${PKG}/"
+          if [ "${{ matrix.is_static }}" != "true" ]; then
+            cp "target/${{ matrix.target }}/release/libwasm_x32_sightglass.so" "dist/${PKG}/"
+            strip "dist/${PKG}/libwasm_x32_sightglass.so" || true
+          fi
           cp README.md "dist/${PKG}/"
-          strip "dist/${PKG}/wasm-x32-cli" "dist/${PKG}/wasm-x32-spec" "dist/${PKG}/libwasm_x32_sightglass.so" || true
+          strip "dist/${PKG}/wasm-x32-cli" "dist/${PKG}/wasm-x32-spec" || true
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
           ls -lh dist/
