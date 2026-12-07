@@ -302,7 +302,7 @@ pub extern "C" fn simd_binop(op: u32, a_ptr: *const u8, b_ptr: *const u8, out_pt
             for i in 0..8 {
                 let p0 = (a[2 * i] as i8 as i16) * (b[2 * i] as i8 as i16);
                 let p1 = (a[2 * i + 1] as i8 as i16) * (b[2 * i + 1] as i8 as i16);
-                let sum = p0.saturating_add(p1);
+                let sum = p0.wrapping_add(p1);
                 out[2 * i..2 * i + 2].copy_from_slice(&sum.to_le_bytes());
             }
         }
