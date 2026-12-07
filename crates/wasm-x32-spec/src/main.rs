@@ -581,7 +581,7 @@ fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
                 Some(Err(format!("expected ref.null (-1), got {}", actual)))
             }
         }
-        WastRet::Core(WastRetCore::RefExtern(exp)) | WastRet::Core(WastRetCore::RefHost(exp)) => {
+        WastRet::Core(WastRetCore::RefExtern(exp)) => {
             let ok = match exp {
                 Some(n) => actual == *n as i64,
                 None => actual != -1i64,
@@ -589,14 +589,14 @@ fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
             if ok {
                 Some(Ok(()))
             } else {
-                Some(Err(format!("expected ref.extern/host {:?}, got {}", exp, actual)))
+                Some(Err(format!("expected ref.extern {:?}, got {}", exp, actual)))
             }
         }
-        WastRet::Core(WastRetCore::RefExn) => {
-            if actual != -1i64 {
+        WastRet::Core(WastRetCore::RefHost(n)) => {
+            if actual == *n as i64 {
                 Some(Ok(()))
             } else {
-                Some(Err("expected non-null exnref, got null".into()))
+                Some(Err(format!("expected ref.host {}, got {}", n, actual)))
             }
         }
         WastRet::Core(WastRetCore::RefFunc(_))
