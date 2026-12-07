@@ -621,17 +621,21 @@ impl SpecInstance {
 
     fn invoke(&mut self, name: &str, args: &[WastArg<'_>]) -> InvokeOutcome {
         if self.tainted {
+            eprintln!("INVOKE_SKIP tainted: {}", name);
             return InvokeOutcome::Skipped;
         }
         let Some(&func_idx) = self.exports.get(name) else {
+            eprintln!("INVOKE_SKIP no_export: {}", name);
             return InvokeOutcome::Skipped;
         };
         let Some(ftype) = self.module.func_type_of(func_idx).cloned() else {
+            eprintln!("INVOKE_SKIP no_ftype: {}", name);
             return InvokeOutcome::Skipped;
         };
         if ftype.results.len() > 4
             || (ftype.results.len() >= 2 && ftype.results.iter().any(|v| *v == ValType::V128))
         {
+            eprintln!("INVOKE_SKIP results={:?}: {}", ftype.results, name);
             return InvokeOutcome::Skipped;
         }
         let mut raw_args = Vec::with_capacity(args.len());
@@ -654,6 +658,7 @@ impl SpecInstance {
         }
 
         if !self.all_callees_ready(func_idx.0) {
+            eprintln!("INVOKE_SKIP callees_not_ready: {} err={:?}", name, self.compiled.get(&func_idx.0).and_then(|r| r.as_ref().err()));
             return InvokeOutcome::Skipped;
         }
         if let Some(m0) = self._memories.first() {
