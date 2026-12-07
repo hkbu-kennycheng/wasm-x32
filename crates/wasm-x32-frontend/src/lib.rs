@@ -153,9 +153,16 @@ pub enum GlobalInitExpr {
     StructNew { type_idx: u32, vals: Vec<i64> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefTypeInfo {
+    pub nullable: bool,
+    pub heap: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalDecl {
     pub val_type: ValType,
+    pub ref_type: Option<RefTypeInfo>,
     pub mutable: bool,
     pub init_i64: i64,
     pub init_hi64: i64,
@@ -167,8 +174,8 @@ pub struct GlobalDecl {
 pub enum ImportKind {
     Func(TypeIdx),
     Memory(MemoryPlan),
-    Global { val_type: ValType, mutable: bool },
-    Table { min: u32, max: Option<u32> },
+    Global { val_type: ValType, ref_type: Option<RefTypeInfo>, mutable: bool },
+    Table { min: u32, max: Option<u32>, is_table64: bool },
     Tag(TypeIdx),
 }
 
@@ -194,11 +201,13 @@ pub struct ExportDecl {
     pub kind: ExportKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TablePlan {
     pub min: u32,
     pub max: Option<u32>,
     pub elem_type: u8,
+    pub is_table64: bool,
+    pub init_expr: Option<GlobalInitExpr>,
 }
 
 #[derive(Debug, Clone)]
@@ -448,14 +457,34 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn read_val_type(&mut self) -> Result<ValType, DecodeError> {
+    fn read_val_type_ex(&mut self) -> Result<(ValType, Option<RefTypeInfo>), DecodeError> {
         let b = self.read_u8()?;
         if b == 0x63 || b == 0x64 {
-            let _ht = self.read_i64_leb()?;
-            Ok(ValType::FuncRef)
+            let ht = self.read_i64_leb()?;
+            Ok((ValType::FuncRef, Some(RefTypeInfo { nullable: b == 0x63, heap: ht })))
         } else {
-            ValType::from_byte(b)
+            let vt = ValType::from_byte(b)?;
+            let rt = match b {
+                0x70 => Some(RefTypeInfo { nullable: true, heap: -16 }),
+                0x6F => Some(RefTypeInfo { nullable: true, heap: -17 }),
+                0x6E => Some(RefTypeInfo { nullable: true, heap: -18 }),
+                0x6D => Some(RefTypeInfo { nullable: true, heap: -19 }),
+                0x6C => Some(RefTypeInfo { nullable: true, heap: -20 }),
+                0x6B => Some(RefTypeInfo { nullable: true, heap: -21 }),
+                0x6A => Some(RefTypeInfo { nullable: true, heap: -22 }),
+                0x69 => Some(RefTypeInfo { nullable: true, heap: -23 }),
+                0x71 => Some(RefTypeInfo { nullable: true, heap: -15 }),
+                0x72 => Some(RefTypeInfo { nullable: true, heap: -14 }),
+                0x73 => Some(RefTypeInfo { nullable: true, heap: -13 }),
+                0x74 => Some(RefTypeInfo { nullable: true, heap: -12 }),
+                _ => None,
+            };
+            Ok((vt, rt))
         }
+    }
+
+    fn read_val_type(&mut self) -> Result<ValType, DecodeError> {
+        Ok(self.read_val_type_ex()?.0)
     }
 
     fn read_ref_type_byte(&mut self) -> Result<u8, DecodeError> {
@@ -699,8 +728,8 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         }
                         0x01 => {
                             let _elem = sr.read_ref_type_byte()?;
-                            let (min, max) = sr.read_limits()?;
-                            ImportKind::Table { min, max }
+                            let (min, max, is_table64) = sr.read_limits_ex()?;
+                            ImportKind::Table { min, max, is_table64 }
                         }
                         0x02 => {
                             let (min_pages, max_pages, is_memory64) = sr.read_limits_ex()?;
@@ -714,9 +743,9 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             ImportKind::Memory(plan)
                         }
                         0x03 => {
-                            let val_type = sr.read_val_type()?;
+                            let (val_type, ref_type) = sr.read_val_type_ex()?;
                             let mutable = sr.read_u8()? != 0;
-                            ImportKind::Global { val_type, mutable }
+                            ImportKind::Global { val_type, ref_type, mutable }
                         }
                         0x04 => {
                             let _attr = sr.read_u8()?;
@@ -741,15 +770,34 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                 }
             }
             4 => {
-                // Table section
+                // Table section (supports Wasm 3.0 0x40 0x00 table initializer exprs + table64)
                 let count = sr.read_u32_leb()?;
                 for _ in 0..count {
+                    let peek = sr.bytes.get(sr.pos).copied().ok_or(DecodeError::UnexpectedEof)?;
+                    let has_init = if peek == 0x40 {
+                        let _ = sr.read_u8()?;
+                        let _zero = sr.read_u8()?;
+                        true
+                    } else {
+                        false
+                    };
                     let elem_type = sr.read_ref_type_byte()?;
-                    if elem_type == 0x40 {
-                        return Err(DecodeError::InvalidTypeTag(0x40));
-                    }
-                    let (min, max) = sr.read_limits()?;
-                    info.tables.push(TablePlan { min, max, elem_type });
+                    let (min, max, is_table64) = sr.read_limits_ex()?;
+                    let init_expr = if has_init {
+                        let op = sr.read_u8()?;
+                        let expr = match op {
+                            0xD0 => { let _ = sr.read_i64_leb()?; GlobalInitExpr::Val(-1i64) }
+                            0xD2 => GlobalInitExpr::Val(sr.read_u32_leb()? as i64),
+                            0x23 => GlobalInitExpr::GlobalRef(sr.read_u32_leb()?),
+                            other => return Err(DecodeError::InvalidTypeTag(other)),
+                        };
+                        let end_op = sr.read_u8()?;
+                        if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
+                        Some(expr)
+                    } else {
+                        None
+                    };
+                    info.tables.push(TablePlan { min, max, elem_type, is_table64, init_expr });
                 }
             }
             5 => {
@@ -778,7 +826,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                 // Global section
                 let count = sr.read_u32_leb()?;
                 for _ in 0..count {
-                    let val_type = sr.read_val_type()?;
+                    let (val_type, ref_type) = sr.read_val_type_ex()?;
                     let mutable = sr.read_u8()? != 0;
                     let mut init_i64 = 0i64;
                     let mut init_hi64 = 0i64;
@@ -887,6 +935,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                     }
                     info.globals.push(GlobalDecl {
                         val_type,
+                        ref_type,
                         mutable,
                         init_i64,
                         init_hi64,

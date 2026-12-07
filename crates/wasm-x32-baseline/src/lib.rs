@@ -440,8 +440,22 @@ impl ControlFrame {
 pub fn make_vmctx_wrapper(target_ptr: usize, vmctx_ptr: usize) -> Result<ExecutableCode, String> {
     let mut a = Assembler::new();
     a.push(Gpr::R12);
+    a.push(Gpr::R14);
+    a.push(Gpr::R15);
     a.mov_ri64(Gpr::R12, vmctx_ptr as u64);
+    #[cfg(target_pointer_width = "32")]
+    {
+        a.mov_rm32(Gpr::R14, Gpr::R12, VMContext::OFF_MEM0_BASE);
+        a.mov_rm32(Gpr::R15, Gpr::R12, VMContext::OFF_MEM0_LEN);
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        a.mov_rm64(Gpr::R14, Gpr::R12, VMContext::OFF_MEM0_BASE);
+        a.mov_rm64(Gpr::R15, Gpr::R12, VMContext::OFF_MEM0_LEN);
+    }
     a.call_external(target_ptr);
+    a.pop(Gpr::R15);
+    a.pop(Gpr::R14);
     a.pop(Gpr::R12);
     a.ret();
     a.finalize();

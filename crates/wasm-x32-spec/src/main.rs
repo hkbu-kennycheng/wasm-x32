@@ -24,12 +24,64 @@ fn tag_type_hash(module: &ModuleInfo, ti: u32) -> u64 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ResolvedRefType {
+    nullable: bool,
+    heap: i64,       // < 0 for abstract heap types, >= 0 for concrete
+    type_hash: u64,  // canonical hash if heap >= 0
+    is_func_concrete: bool,
+}
+
+fn resolve_ref_type(module: &ModuleInfo, rt: Option<wasm_x32_frontend::RefTypeInfo>) -> Option<ResolvedRefType> {
+    let r = rt?;
+    if r.heap >= 0 {
+        let ti = r.heap as usize;
+        let is_func = matches!(module.gc_types.get(ti), Some(wasm_x32_frontend::GcTypeDef::Func));
+        let h = module.types.get(ti).map(|ft| ft.canonical_hash()).unwrap_or(0);
+        Some(ResolvedRefType { nullable: r.nullable, heap: 0, type_hash: h, is_func_concrete: is_func })
+    } else {
+        Some(ResolvedRefType { nullable: r.nullable, heap: r.heap, type_hash: 0, is_func_concrete: false })
+    }
+}
+
+fn ref_type_matches(exp: Option<ResolvedRefType>, req: Option<ResolvedRefType>, mutable: bool) -> bool {
+    match (exp, req) {
+        (None, None) => true,
+        (Some(e), Some(r)) => {
+            if mutable {
+                e == r
+            } else {
+                let null_ok = !e.nullable || r.nullable;
+                let heap_ok = if e.heap >= 0 && r.heap >= 0 {
+                    e.type_hash == r.type_hash
+                } else if e.heap >= 0 && r.heap == -16 {
+                    e.is_func_concrete
+                } else {
+                    e.heap == r.heap
+                };
+                null_ok && heap_ok
+            }
+        }
+        _ => false,
+    }
+}
+
+struct RegisteredGlobal {
+    val_type: ValType,
+    ref_type: Option<ResolvedRefType>,
+    mutable: bool,
+    lo: i64,
+    hi: i64,
+    live_ptr: *const i64,
+    foreign_func: Option<(usize, u64)>,
+}
+
 #[derive(Default)]
 struct RegisteredEnv {
     funcs: HashMap<(String, String), (usize, u64)>,
-    globals: HashMap<(String, String), (ValType, bool, i64, i64)>,
-    memories: HashMap<(String, String), (u32, Option<u32>)>,
-    tables: HashMap<(String, String), (u32, Option<u32>)>,
+    globals: HashMap<(String, String), RegisteredGlobal>,
+    memories: HashMap<(String, String), (u32, Option<u32>, bool)>,
+    tables: HashMap<(String, String), (u32, Option<u32>, bool)>,
     tags: HashMap<(String, String), (u64, u64)>,
     _trampolines: Vec<wasm_x32_runtime::ExecutableCode>,
 }
@@ -39,6 +91,7 @@ struct SpecInstance {
     module: ModuleInfo,
     exports: HashMap<String, FuncIdx>,
     global_exports: HashMap<String, u32>,
+    live_global_ptrs: HashMap<u32, *const i64>,
     compiled: HashMap<u32, Result<CompiledFunction, String>>,
     _func_refs: Vec<usize>,
     _tables: Box<RuntimeTables>,
@@ -59,6 +112,8 @@ impl SpecInstance {
 
         let mut imported_func_ptrs: Vec<usize> = Vec::new();
         let mut imported_globals: Vec<(i64, i64)> = Vec::new();
+        let mut live_global_ptrs: HashMap<u32, *const i64> = HashMap::new();
+        let mut extra_foreign_funcs: Vec<(usize, u64)> = Vec::new();
         let mut imported_tables: Vec<(u32, Option<u32>)> = Vec::new();
         let mut tag_ids: Vec<u64> = Vec::new();
         let mut imported_mems: Vec<(u32, Option<u32>)> = Vec::new();
@@ -77,17 +132,30 @@ impl SpecInstance {
                     }
                     imported_func_ptrs.push(ptr);
                 }
-                ImportKind::Global { val_type, mutable } => {
-                    let Some(&(ev, em, lo, hi)) = env.globals.get(&key) else {
+                ImportKind::Global { val_type, ref_type, mutable } => {
+                    let Some(rg) = env.globals.get(&key) else {
                         return Err(format!("unresolved global import {:?}.{:?}", key.0, key.1));
                     };
-                    if ev != val_type || em != mutable {
+                    let req_rt = resolve_ref_type(&module, ref_type);
+                    let vt_ok = rg.val_type == val_type || (rg.ref_type.is_some() && req_rt.is_some());
+                    if !vt_ok || rg.mutable != mutable || !ref_type_matches(rg.ref_type, req_rt, mutable) {
                         return Err("import global type/mutability mismatch".into());
                     }
-                    imported_globals.push((lo, hi));
+                    let gidx = imported_globals.len() as u32;
+                    if !rg.live_ptr.is_null() {
+                        live_global_ptrs.insert(gidx, rg.live_ptr);
+                    }
+                    if let Some((fptr, fhash)) = rg.foreign_func {
+                        let base_funcs = module.num_imported_funcs as usize + module.bodies.len();
+                        let new_fi = base_funcs + extra_foreign_funcs.len();
+                        extra_foreign_funcs.push((fptr, fhash));
+                        imported_globals.push((new_fi as i64, 0));
+                    } else {
+                        imported_globals.push((rg.lo, rg.hi));
+                    }
                 }
                 ImportKind::Memory(plan) => {
-                    let Some(&(emin, emax)) = env.memories.get(&key) else {
+                    let Some(&(emin, emax, is64)) = env.memories.get(&key) else {
                         return Err(format!("unresolved memory import {:?}.{:?}", key.0, key.1));
                     };
                     let max_ok = match (plan.max_pages, emax) {
@@ -95,13 +163,13 @@ impl SpecInstance {
                         (Some(_), None) => false,
                         (Some(rm), Some(em)) => em <= rm,
                     };
-                    if emin < plan.min_pages || !max_ok {
+                    if is64 != plan.is_memory64 || emin < plan.min_pages || !max_ok {
                         return Err("import memory limits mismatch".into());
                     }
                     imported_mems.push((emin, emax));
                 }
-                ImportKind::Table { min, max } => {
-                    let Some(&(emin, emax)) = env.tables.get(&key) else {
+                ImportKind::Table { min, max, is_table64 } => {
+                    let Some(&(emin, emax, is64)) = env.tables.get(&key) else {
                         return Err(format!("unresolved table import {:?}.{:?}", key.0, key.1));
                     };
                     let max_ok = match (max, emax) {
@@ -109,7 +177,7 @@ impl SpecInstance {
                         (Some(_), None) => false,
                         (Some(rm), Some(em)) => em <= rm,
                     };
-                    if emin < min || !max_ok {
+                    if is64 != is_table64 || emin < min || !max_ok {
                         return Err("import table limits mismatch".into());
                     }
                     imported_tables.push((emin, emax));
@@ -260,8 +328,12 @@ impl SpecInstance {
         } else {
             globals.as_mut_ptr()
         };
-        let total_funcs = module.num_imported_funcs as usize + module.bodies.len();
+        let base_funcs = module.num_imported_funcs as usize + module.bodies.len();
+        let total_funcs = base_funcs + extra_foreign_funcs.len();
         let mut func_refs = vec![0usize; total_funcs];
+        for (ei, &(fptr, _)) in extra_foreign_funcs.iter().enumerate() {
+            func_refs[base_funcs + ei] = fptr;
+        }
         for (i, &ptr) in imported_func_ptrs.iter().enumerate() {
             func_refs[i] = ptr;
         }
@@ -284,7 +356,12 @@ impl SpecInstance {
         let mut tables_vec: Vec<Vec<i64>> = imported_tables
             .iter()
             .map(|&(min, _)| vec![-1i64; min as usize])
-            .chain(module.tables.iter().map(|t| vec![-1i64; t.min as usize]))
+            .chain(module.tables.iter().map(|t| {
+                let fill_val = t.init_expr.as_ref()
+                    .and_then(|expr| eval_gc_expr(expr, &globals, &mut gc_heap))
+                    .unwrap_or(-1i64);
+                vec![fill_val; t.min as usize]
+            }))
             .collect();
         let mut elem_segs_rt: Vec<Vec<i64>> = Vec::with_capacity(module.elem_segments.len());
         for es in &module.elem_segments {
@@ -324,10 +401,13 @@ impl SpecInstance {
                 func_type_indices[fi] = ti.0;
             }
         }
-        for fi in 0..total_funcs {
+        for fi in 0..base_funcs {
             if let Some(ft) = module.func_type_of(FuncIdx(fi as u32)) {
                 func_type_hashes[fi] = ft.canonical_hash();
             }
+        }
+        for (ei, &(_, fhash)) in extra_foreign_funcs.iter().enumerate() {
+            func_type_hashes[base_funcs + ei] = fhash;
         }
         let table_max = imported_tables
             .iter()
@@ -397,6 +477,7 @@ impl SpecInstance {
             module,
             exports,
             global_exports,
+            live_global_ptrs,
             compiled,
             _func_refs: func_refs,
             _tables: rt_tables,
@@ -697,14 +778,16 @@ struct FileStats {
 
 fn resolve_instance<'a>(
     invoke: &WastInvoke<'_>,
-    current: &'a mut Option<SpecInstance>,
-    named: &'a mut HashMap<String, SpecInstance>,
+    current: Option<usize>,
+    named: &HashMap<String, usize>,
+    instances: &'a mut [Box<SpecInstance>],
 ) -> Option<&'a mut SpecInstance> {
-    if let Some(id) = invoke.module {
-        named.get_mut(id.name())
+    let idx = if let Some(id) = invoke.module {
+        named.get(id.name()).copied()?
     } else {
-        current.as_mut()
-    }
+        current?
+    };
+    instances.get_mut(idx).map(|b| &mut **b)
 }
 
 fn run_wast_file(path: &Path) -> FileStats {
@@ -722,8 +805,9 @@ fn run_wast_file(path: &Path) -> FileStats {
         return stats;
     };
 
-    let mut current: Option<SpecInstance> = None;
-    let mut named: HashMap<String, SpecInstance> = HashMap::new();
+    let mut instances: Vec<Box<SpecInstance>> = Vec::new();
+    let mut current: Option<usize> = None;
+    let mut named: HashMap<String, usize> = HashMap::new();
     let mut env = RegisteredEnv::default();
     {
         extern "C" fn spectest_noop() {}
@@ -742,14 +826,16 @@ fn run_wast_file(path: &Path) -> FileStats {
             let h = FuncType { params, results: vec![], rec_group_tag: 0 }.canonical_hash();
             env.funcs.insert(("spectest".to_string(), fname.to_string()), (p, h));
         }
-        env.globals.insert(("spectest".into(), "global_i32".into()), (ValType::I32, false, 666i64, 0));
-        env.globals.insert(("spectest".into(), "global_i64".into()), (ValType::I64, false, 666i64, 0));
-        env.globals.insert(("spectest".into(), "global_f32".into()), (ValType::F32, false, (666.6f32).to_bits() as i64, 0));
-        env.globals.insert(("spectest".into(), "global_f64".into()), (ValType::F64, false, (666.6f64).to_bits() as i64, 0));
-        env.memories.insert(("spectest".into(), "memory".into()), (1, Some(2)));
-        env.tables.insert(("spectest".into(), "table".into()), (10, Some(20)));
+        let mk_g = |val_type, lo| RegisteredGlobal {
+            val_type, ref_type: None, mutable: false, lo, hi: 0, live_ptr: core::ptr::null(), foreign_func: None,
+        };
+        env.globals.insert(("spectest".into(), "global_i32".into()), mk_g(ValType::I32, 666i64));
+        env.globals.insert(("spectest".into(), "global_i64".into()), mk_g(ValType::I64, 666i64));
+        env.globals.insert(("spectest".into(), "global_f32".into()), mk_g(ValType::F32, (666.6f32).to_bits() as i64));
+        env.globals.insert(("spectest".into(), "global_f64".into()), mk_g(ValType::F64, (666.6f64).to_bits() as i64));
+        env.memories.insert(("spectest".into(), "memory".into()), (1, Some(2), false));
+        env.tables.insert(("spectest".into(), "table".into()), (10, Some(20), false));
     }
-    let mut _kept_instances: Vec<Box<SpecInstance>> = Vec::new();
 
     for directive in wast.directives {
         match directive {
@@ -761,120 +847,153 @@ fn run_wast_file(path: &Path) -> FileStats {
                 match qwat.encode() {
                     Ok(bytes) => match SpecInstance::from_wasm(bytes, &env) {
                         Ok(inst) => {
+                            let idx = instances.len();
+                            instances.push(Box::new(inst));
                             if let Some(n) = id_name {
-                                if let Ok(inst2) = SpecInstance::from_wasm(inst.wasm.clone(), &env) {
-                                    named.insert(n, inst2);
-                                }
+                                named.insert(n, idx);
                             }
-                            current = Some(inst);
+                            current = Some(idx);
                         }
                         Err(_) => {
                             current = None;
-                            for inst in named.values_mut() {
-                                if inst.has_mutable_state() {
-                                    inst.tainted = true;
+                            for &idx in named.values() {
+                                if instances[idx].has_mutable_state() {
+                                    instances[idx].tainted = true;
                                 }
                             }
                         }
                     },
                     Err(_) => {
                         current = None;
-                        for inst in named.values_mut() {
-                            if inst.has_mutable_state() {
-                                inst.tainted = true;
+                        for &idx in named.values() {
+                            if instances[idx].has_mutable_state() {
+                                instances[idx].tainted = true;
                             }
                         }
                     }
                 }
             }
             WastDirective::Register { name, module, .. } => {
-                let src_info = if let Some(id) = module {
-                    named.get(id.name()).map(|i| (i.wasm.clone(), i.has_mutable_state()))
+                let src_idx = if let Some(id) = module {
+                    named.get(id.name()).copied()
                 } else {
-                    current.as_ref().map(|i| (i.wasm.clone(), i.has_mutable_state()))
+                    current
                 };
-                if let Some((bytes, is_mut_mod)) = src_info {
-                    if let Ok(kept_raw) = SpecInstance::from_wasm(bytes, &env) {
-                        let kept = Box::new(kept_raw);
-                        if !is_mut_mod {
-                        for (exp_name, &fi) in &kept.exports {
-                            let is_leaf = matches!(
-                                kept.compiled.get(&fi.0),
-                                Some(Ok(cf)) if cf.callees.is_empty() && cf.indirect_type_hashes.is_empty()
-                            );
-                            if is_leaf {
-                                let mut ptr = kept._func_refs.get(fi.0 as usize).copied().unwrap_or(0);
-                                let hash = kept._tables.func_type_hashes.get(fi.0 as usize).copied().unwrap_or(0);
-                                if ptr != 0 {
-                                    let n_params = kept.module.func_type_of(fi).map(|ft| ft.params.len()).unwrap_or(99);
-                                    if !kept._tables.tag_ids.is_empty() && n_params <= 2 {
-                                        if let Ok(code) = make_vmctx_wrapper(ptr, (&kept.vmctx as *const VMContext) as usize) {
-                                            ptr = code.entry_ptr();
-                                            env._trampolines.push(code);
-                                        }
-                                    }
-                                    env.funcs.insert((name.to_string(), exp_name.clone()), (ptr, hash));
-                                }
+                if let Some(idx) = src_idx {
+                    let kept = &instances[idx];
+                    for (exp_name, &fi) in &kept.exports {
+                        if kept.all_callees_ready(fi.0) {
+                            let raw_ptr = kept._func_refs.get(fi.0 as usize).copied().unwrap_or(0);
+                            let hash = kept._tables.func_type_hashes.get(fi.0 as usize).copied().unwrap_or(0);
+                            let n_params = kept.module.func_type_of(fi).map(|ft| ft.params.len()).unwrap_or(99);
+                            if raw_ptr != 0 && n_params <= 2 {
+                                let ptr = if let Ok(code) = make_vmctx_wrapper(raw_ptr, (&kept.vmctx as *const VMContext) as usize) {
+                                    let ep = code.entry_ptr();
+                                    env._trampolines.push(code);
+                                    ep
+                                } else {
+                                    raw_ptr
+                                };
+                                env.funcs.insert((name.to_string(), exp_name.clone()), (ptr, hash));
                             }
                         }
-                        }
-                        for (gname, &gidx) in &kept.global_exports {
-                            if let Some(vt) = kept.module.global_type_of(gidx) {
-                                let lo = kept._globals.get((gidx as usize) * 2).copied().unwrap_or(0);
-                                let hi = kept._globals.get((gidx as usize) * 2 + 1).copied().unwrap_or(0);
-                                let is_mut = kept.module.globals.get(gidx as usize).map(|g| g.mutable).unwrap_or(false);
-                                if !is_mut && vt != ValType::FuncRef && vt != ValType::ExternRef {
-                                    env.globals.insert((name.to_string(), gname.clone()), (vt, false, lo, hi));
+                    }
+                    for (gname, &gidx) in &kept.global_exports {
+                        if let Some(vt) = kept.module.global_type_of(gidx) {
+                            let lo = kept._globals.get((gidx as usize) * 2).copied().unwrap_or(0);
+                            let hi = kept._globals.get((gidx as usize) * 2 + 1).copied().unwrap_or(0);
+                            let mut imp_g = 0u32;
+                            let mut g_mut = false;
+                            let mut g_rt = None;
+                            for imp in &kept.module.imports {
+                                if let ImportKind::Global { ref_type, mutable, .. } = imp.kind {
+                                    if imp_g == gidx { g_mut = mutable; g_rt = ref_type; break; }
+                                    imp_g += 1;
                                 }
                             }
-                        }
-                        for exp in &kept.module.exports {
-                            match exp.kind {
-                                ExportKind::Memory(mi) => {
-                                    if kept.module.bodies.is_empty() && kept.module.data_segments.is_empty() {
-                                        if let Some(m) = kept.module.memories.get(mi.0 as usize) {
-                                            env.memories.insert((name.to_string(), kept.module.name(exp.name).to_string()), (m.min_pages, m.max_pages));
-                                        }
-                                    }
+                            if let Some(li) = gidx.checked_sub(imp_g) {
+                                if let Some(gd) = kept.module.globals.get(li as usize) {
+                                    g_mut = gd.mutable;
+                                    g_rt = gd.ref_type;
                                 }
-                                ExportKind::Table(ti) => {
-                                    if kept.module.bodies.is_empty() && kept.module.elem_segments.is_empty() {
-                                        if let Some(t) = kept.module.tables.get(ti.0 as usize) {
-                                            env.tables.insert((name.to_string(), kept.module.name(exp.name).to_string()), (t.min, t.max));
-                                        }
-                                    }
-                                }
-                                ExportKind::Tag(tag_idx) => {
-                                    if let Some(&tid) = kept._tables.tag_ids.get(tag_idx as usize) {
-                                        let mut th = 0u64;
-                                        let mut imp_t = 0u32;
-                                        let mut found_ti = None;
-                                        for imp in &kept.module.imports {
-                                            if let ImportKind::Tag(ti) = imp.kind {
-                                                if imp_t == tag_idx { found_ti = Some(ti.0); break; }
-                                                imp_t += 1;
-                                            }
-                                        }
-                                        if found_ti.is_none() {
-                                            if let Some(li) = tag_idx.checked_sub(imp_t) {
-                                                found_ti = kept.module.tags.get(li as usize).map(|t| t.0);
-                                            }
-                                        }
-                                        if let Some(ti) = found_ti {
-                                            th = tag_type_hash(&kept.module, ti);
-                                        }
-                                        env.tags.insert((name.to_string(), kept.module.name(exp.name).to_string()), (tid, th));
-                                    }
-                                }
-                                _ => {}
                             }
+                            let resolved_rt = resolve_ref_type(&kept.module, g_rt);
+                            let live_ptr = if let Some(&p) = kept.live_global_ptrs.get(&gidx) {
+                                p
+                            } else if (gidx as usize) * 2 < kept._globals.len() {
+                                unsafe { kept._globals.as_ptr().add((gidx as usize) * 2) }
+                            } else {
+                                core::ptr::null()
+                            };
+                            let mut foreign_func = None;
+                            if resolved_rt.is_some() && lo >= 0 && (lo as u64) < (kept._func_refs.len() as u64) {
+                                let fi = lo as usize;
+                                let raw_ptr = kept._func_refs[fi];
+                                let fhash = kept._tables.func_type_hashes.get(fi).copied().unwrap_or(0);
+                                if raw_ptr != 0 {
+                                    if let Ok(code) = make_vmctx_wrapper(raw_ptr, (&kept.vmctx as *const VMContext) as usize) {
+                                        let ep = code.entry_ptr();
+                                        env._trampolines.push(code);
+                                        foreign_func = Some((ep, fhash));
+                                    }
+                                }
+                            }
+                            env.globals.insert((name.to_string(), gname.clone()), RegisteredGlobal {
+                                val_type: vt,
+                                ref_type: resolved_rt,
+                                mutable: g_mut,
+                                lo,
+                                hi,
+                                live_ptr,
+                                foreign_func,
+                            });
                         }
-                        _kept_instances.push(kept);
+                    }
+                    for exp in &kept.module.exports {
+                        match exp.kind {
+                            ExportKind::Memory(mi) => {
+                                if kept.module.bodies.is_empty() && kept.module.data_segments.is_empty() {
+                                    if let Some(m) = kept.module.memories.get(mi.0 as usize) {
+                                        env.memories.insert((name.to_string(), kept.module.name(exp.name).to_string()), (m.min_pages, m.max_pages, m.is_memory64));
+                                    }
+                                }
+                            }
+                            ExportKind::Table(ti) => {
+                                if kept.module.bodies.is_empty() && kept.module.elem_segments.is_empty() {
+                                    if let Some(t) = kept.module.tables.get(ti.0 as usize) {
+                                        env.tables.insert((name.to_string(), kept.module.name(exp.name).to_string()), (t.min, t.max, t.is_table64));
+                                    }
+                                }
+                            }
+                            ExportKind::Tag(tag_idx) => {
+                                if let Some(&tid) = kept._tables.tag_ids.get(tag_idx as usize) {
+                                    let mut th = 0u64;
+                                    let mut imp_t = 0u32;
+                                    let mut found_ti = None;
+                                    for imp in &kept.module.imports {
+                                        if let ImportKind::Tag(ti) = imp.kind {
+                                            if imp_t == tag_idx { found_ti = Some(ti.0); break; }
+                                            imp_t += 1;
+                                        }
+                                    }
+                                    if found_ti.is_none() {
+                                        if let Some(li) = tag_idx.checked_sub(imp_t) {
+                                            found_ti = kept.module.tags.get(li as usize).map(|t| t.0);
+                                        }
+                                    }
+                                    if let Some(ti) = found_ti {
+                                        th = tag_type_hash(&kept.module, ti);
+                                    }
+                                    env.tags.insert((name.to_string(), kept.module.name(exp.name).to_string()), (tid, th));
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
             WastDirective::Invoke(invoke) => {
-                if let Some(inst) = resolve_instance(&invoke, &mut current, &mut named) {
+                if let Some(inst) = resolve_instance(&invoke, current, &named, &mut instances) {
                     if matches!(inst.invoke(invoke.name, &invoke.args), InvokeOutcome::Skipped)
                         && inst.has_mutable_state()
                     {
@@ -884,15 +1003,20 @@ fn run_wast_file(path: &Path) -> FileStats {
             }
             WastDirective::AssertReturn { span, exec, results } => {
                 if let WastExecute::Get { module: mod_id, global: gname, .. } = exec {
-                    let inst_opt = match mod_id {
-                        Some(id) => named.get(id.name()),
-                        None => current.as_ref(),
+                    let inst_idx = match mod_id {
+                        Some(id) => named.get(id.name()).copied(),
+                        None => current,
                     };
-                    if let Some(inst) = inst_opt {
+                    if let Some(inst) = inst_idx.and_then(|i| instances.get(i)) {
                         if !inst.tainted && results.len() == 1 {
                             if let Some(&gidx) = inst.global_exports.get(gname) {
                                 let vt = inst.module.global_type_of(gidx);
-                                if let Some(&lo) = inst._globals.get((gidx as usize) * 2) {
+                                let lo_opt = if let Some(&p) = inst.live_global_ptrs.get(&gidx) {
+                                    Some(unsafe { *p })
+                                } else {
+                                    inst._globals.get((gidx as usize) * 2).copied()
+                                };
+                                if let Some(lo) = lo_opt {
                                     let chk = if vt == Some(ValType::V128) {
                                         let hi = inst._globals.get((gidx as usize) * 2 + 1).copied().unwrap_or(0);
                                         let mut bytes = [0u8; 16];
@@ -929,7 +1053,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                     stats.skipped += 1;
                     continue;
                 }
-                let Some(inst) = resolve_instance(&invoke, &mut current, &mut named) else {
+                let Some(inst) = resolve_instance(&invoke, current, &named, &mut instances) else {
                     stats.skipped += 1;
                     continue;
                 };
@@ -1040,24 +1164,24 @@ fn run_wast_file(path: &Path) -> FileStats {
                             _ => {}
                         }
                     }
-                    for inst in named.values_mut() {
-                        if inst.has_mutable_state() {
-                            inst.tainted = true;
+                    for &idx in named.values() {
+                        if instances[idx].has_mutable_state() {
+                            instances[idx].tainted = true;
                         }
                     }
                     stats.skipped += 1;
                     continue;
                 }
                 let WastExecute::Invoke(invoke) = exec else {
-                    for inst in named.values_mut() {
-                        if inst.has_mutable_state() {
-                            inst.tainted = true;
+                    for &idx in named.values() {
+                        if instances[idx].has_mutable_state() {
+                            instances[idx].tainted = true;
                         }
                     }
                     stats.skipped += 1;
                     continue;
                 };
-                let Some(inst) = resolve_instance(&invoke, &mut current, &mut named) else {
+                let Some(inst) = resolve_instance(&invoke, current, &named, &mut instances) else {
                     stats.skipped += 1;
                     continue;
                 };
@@ -1145,7 +1269,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                 }
             }
             WastDirective::AssertExhaustion { call, .. } => {
-                if let Some(inst) = resolve_instance(&call, &mut current, &mut named) {
+                if let Some(inst) = resolve_instance(&call, current, &named, &mut instances) {
                     if matches!(inst.invoke(call.name, &call.args), InvokeOutcome::Trap(_)) {
                         stats.passed += 1;
                         continue;
@@ -1158,7 +1282,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                     stats.skipped += 1;
                     continue;
                 };
-                let Some(inst) = resolve_instance(&invoke, &mut current, &mut named) else {
+                let Some(inst) = resolve_instance(&invoke, current, &named, &mut instances) else {
                     stats.skipped += 1;
                     continue;
                 };
