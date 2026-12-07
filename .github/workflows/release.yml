@@ -119,5 +119,6 @@ jobs:
         shell: bash
         run: |
           gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "wasm-x32 ${GITHUB_REF_NAME}" \
             --generate-notes
