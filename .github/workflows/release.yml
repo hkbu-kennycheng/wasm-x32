@@ -67,10 +67,13 @@ jobs:
           cargo build --release --target ${{ matrix.target }} \
             --bin wasm-x32-cli \
             --bin wasm-x32-spec
-          file "target/${{ matrix.target }}/release/wasm-x32-cli"
-          file "target/${{ matrix.target }}/release/wasm-x32-spec"
-          file "target/${{ matrix.target }}/release/wasm-x32-cli" | grep -q "statically linked"
-          file "target/${{ matrix.target }}/release/wasm-x32-spec" | grep -q "statically linked"
+          for bin in wasm-x32-cli wasm-x32-spec; do
+            p="target/${{ matrix.target }}/release/${bin}"
+            file "$p"
+            file "$p" | grep -qE "statically linked|static-pie linked"
+            ! readelf -l "$p" | grep -q "INTERP"
+            ! readelf -d "$p" | grep -q "(NEEDED)"
+          done
 
       - name: Stage release tarball & SHA-256
         shell: bash
