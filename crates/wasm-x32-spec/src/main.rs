@@ -877,6 +877,7 @@ fn resolve_instance<'a>(
 fn run_wast_file(path: &Path) -> FileStats {
     let mut stats = FileStats::default();
     let Ok(src) = fs::read_to_string(path) else {
+        eprintln!("SKIP_LINE_880 {}", path.file_name().unwrap().to_string_lossy());
         stats.skipped += 1;
         return stats;
     };
@@ -907,7 +908,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                             continue;
                         }
                         let u = ch as u32;
-                        if matches!(u, 0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069) {
+                        if u >= 0x80 {
                             let mut utf8 = [0u8; 4];
                             for &b in ch.encode_utf8(&mut utf8).as_bytes() {
                                 escaped.push_str(&format!("\\{:02x}", b));
@@ -927,12 +928,14 @@ fn run_wast_file(path: &Path) -> FileStats {
                     Ok(b) => b,
                     Err(e2) => {
                         eprintln!("PARSEBUF FAIL {}: {}", path.display(), e2);
+                        eprintln!("SKIP_LINE_930 {}", path.file_name().unwrap().to_string_lossy());
                         stats.skipped += 1;
                         return stats;
                     }
                 }
             } else {
                 eprintln!("PARSEBUF FAIL {}: {}", path.display(), e);
+                eprintln!("SKIP_LINE_936 {}", path.file_name().unwrap().to_string_lossy());
                 stats.skipped += 1;
                 return stats;
             }
@@ -954,7 +957,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         if ch == '\\' { escaped.push(ch); prev_bs = true; continue; }
                         if ch == '"' { in_str = false; escaped.push(ch); continue; }
                         let u = ch as u32;
-                        if matches!(u, 0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069) {
+                        if u >= 0x80 {
                             let mut utf8 = [0u8; 4];
                             for &b in ch.encode_utf8(&mut utf8).as_bytes() {
                                 escaped.push_str(&format!("\\{:02x}", b));
@@ -976,16 +979,19 @@ fn run_wast_file(path: &Path) -> FileStats {
                         Ok(w) => w,
                         Err(e2) => {
                             eprintln!("WAST PARSE FAIL {}: {}", path.display(), e2);
+                            eprintln!("SKIP_LINE_979 {}", path.file_name().unwrap().to_string_lossy());
                             stats.skipped += 1;
                             return stats;
                         }
                     }
                 } else {
+                    eprintln!("SKIP_LINE_984 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     return stats;
                 }
             } else {
                 eprintln!("WAST PARSE FAIL {}: {}", path.display(), e);
+                eprintln!("SKIP_LINE_989 {}", path.file_name().unwrap().to_string_lossy());
                 stats.skipped += 1;
                 return stats;
             }
@@ -1309,6 +1315,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                                     };
                                     match chk {
                                         Some(Ok(())) => { stats.passed += 1; continue; }
+                                        eprintln!("SKIP_LINE_1312 {}", path.file_name().unwrap().to_string_lossy());
                                         None => { stats.skipped += 1; continue; }
                                         Some(Err(e)) => {
                                             let (line, _) = span.linecol_in(src_ref);
@@ -1323,18 +1330,22 @@ fn run_wast_file(path: &Path) -> FileStats {
                             }
                         }
                     }
+                    eprintln!("SKIP_LINE_1326 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 }
                 let WastExecute::Invoke(invoke) = exec else {
+                    eprintln!("SKIP_LINE_1330 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 };
                 if results.len() > 4 {
+                    eprintln!("SKIP_LINE_1334 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 }
                 let Some(inst) = resolve_instance(&invoke, current, &named, &mut instances) else {
+                    eprintln!("SKIP_LINE_1338 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 };
@@ -1343,6 +1354,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         if inst.has_mutable_state() {
                             inst.tainted = true;
                         }
+                        eprintln!("SKIP_LINE_1346 {}", path.file_name().unwrap().to_string_lossy());
                         stats.skipped += 1;
                     }
                     InvokeOutcome::Trap(t) => {
@@ -1359,6 +1371,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                     }
                     InvokeOutcome::OkMulti(vals) => {
                         if results.len() != vals.len() {
+                            eprintln!("SKIP_LINE_1362 {}", path.file_name().unwrap().to_string_lossy());
                             stats.skipped += 1;
                         } else {
                             let mut any_none = false;
@@ -1382,6 +1395,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                                     ));
                                 }
                             } else if any_none {
+                                eprintln!("SKIP_LINE_1385 {}", path.file_name().unwrap().to_string_lossy());
                                 stats.skipped += 1;
                             } else {
                                 stats.passed += 1;
@@ -1393,6 +1407,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                             stats.passed += 1;
                         } else {
                             match check_v128_result(bytes, &results[0]) {
+                                eprintln!("SKIP_LINE_1396 {}", path.file_name().unwrap().to_string_lossy());
                                 None => stats.skipped += 1,
                                 Some(Ok(())) => stats.passed += 1,
                                 Some(Err(msg)) => {
@@ -1415,6 +1430,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                             stats.passed += 1;
                         } else {
                             match check_result(val, &results[0]) {
+                                eprintln!("SKIP_LINE_1418 {}", path.file_name().unwrap().to_string_lossy());
                                 None => stats.skipped += 1,
                                 Some(Ok(())) => stats.passed += 1,
                                 Some(Err(msg)) => {
@@ -1450,6 +1466,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                             instances[idx].tainted = true;
                         }
                     }
+                    eprintln!("SKIP_LINE_1453 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 }
@@ -1459,10 +1476,12 @@ fn run_wast_file(path: &Path) -> FileStats {
                             instances[idx].tainted = true;
                         }
                     }
+                    eprintln!("SKIP_LINE_1462 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 };
                 let Some(inst) = resolve_instance(&invoke, current, &named, &mut instances) else {
+                    eprintln!("SKIP_LINE_1466 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 };
@@ -1471,6 +1490,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         if inst.has_mutable_state() {
                             inst.tainted = true;
                         }
+                        eprintln!("SKIP_LINE_1474 {}", path.file_name().unwrap().to_string_lossy());
                         stats.skipped += 1;
                     }
                     InvokeOutcome::Trap(_) => stats.passed += 1,
@@ -1536,6 +1556,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                             // WAT text-syntax rule accepted by wast parser (not a binary validation failure)
                             let (line, _) = span.linecol_in(src_ref);
                             eprintln!("QUOTE_SKIP {}:{} ({})", path.file_name().unwrap().to_string_lossy(), line + 1, message);
+                            eprintln!("SKIP_LINE_1539 {}", path.file_name().unwrap().to_string_lossy());
                             stats.skipped += 1;
                         } else {
                             let (line, _) = span.linecol_in(src_ref);
@@ -1558,14 +1579,17 @@ fn run_wast_file(path: &Path) -> FileStats {
                         continue;
                     }
                 }
+                eprintln!("SKIP_LINE_1561 {}", path.file_name().unwrap().to_string_lossy());
                 stats.skipped += 1;
             }
             WastDirective::AssertException { span, exec } => {
                 let WastExecute::Invoke(invoke) = exec else {
+                    eprintln!("SKIP_LINE_1565 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 };
                 let Some(inst) = resolve_instance(&invoke, current, &named, &mut instances) else {
+                    eprintln!("SKIP_LINE_1569 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 };
@@ -1574,6 +1598,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         if inst.has_mutable_state() {
                             inst.tainted = true;
                         }
+                        eprintln!("SKIP_LINE_1577 {}", path.file_name().unwrap().to_string_lossy());
                         stats.skipped += 1;
                     }
                     InvokeOutcome::Trap(ref msg) if msg.contains("UncaughtException") => {
@@ -1639,6 +1664,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                 stats.skipped += 1;
             }
             _ => {
+                eprintln!("SKIP_LINE_1642 {}", path.file_name().unwrap().to_string_lossy());
                 stats.skipped += 1;
             }
         }
