@@ -1260,7 +1260,8 @@ pub fn compile_function(
                     a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
                     a.call_external(wasm_x32_exn_pop_n as *const () as usize);
                     a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
-                } (tail-call proposal)
+                }
+                // (tail-call proposal)
                 let target_fn = r.read_u32_leb()?;
                 let callee_ty = module
                     .func_type_of(FuncIdx(target_fn))
@@ -1397,7 +1398,8 @@ pub fn compile_function(
                     a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
                     a.call_external(wasm_x32_exn_pop_n as *const () as usize);
                     a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
-                } (tail-call proposal)
+                }
+                // (tail-call proposal)
                 let type_idx = r.read_u32_leb()?;
                 let table_idx = r.read_u32_leb()?;
                 let callee_ty = module
