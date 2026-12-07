@@ -81,7 +81,7 @@ struct RegisteredEnv {
     funcs: HashMap<(String, String), (usize, u64)>,
     globals: HashMap<(String, String), RegisteredGlobal>,
     memories: HashMap<(String, String), (u32, Option<u32>, bool, *mut LinearMemory)>,
-    tables: HashMap<(String, String), (u32, Option<u32>, bool, *mut Vec<i64>)>,
+    tables: HashMap<(String, String), (u32, Option<u32>, bool, Option<ResolvedRefType>, *mut Vec<i64>)>,
     tags: HashMap<(String, String), (u64, u64)>,
     _trampolines: Vec<wasm_x32_runtime::ExecutableCode>,
     _failed_instances: Vec<Box<SpecInstance>>,
@@ -169,8 +169,8 @@ impl SpecInstance {
                     }
                     imported_mems.push((emin, emax, mptr));
                 }
-                ImportKind::Table { min, max, is_table64 } => {
-                    let Some(&(emin, emax, is64, tptr)) = env.tables.get(&key) else {
+                ImportKind::Table { min, max, is_table64, elem_ref_type } => {
+                    let Some(&(emin, emax, is64, exp_rt, tptr)) = env.tables.get(&key) else {
                         return Err(format!("unresolved table import {:?}.{:?}", key.0, key.1));
                     };
                     let max_ok = match (max, emax) {
@@ -178,7 +178,12 @@ impl SpecInstance {
                         (Some(_), None) => false,
                         (Some(rm), Some(em)) => em <= rm,
                     };
-                    if is64 != is_table64 || emin < min || !max_ok {
+                    let req_rt = resolve_ref_type(&module, elem_ref_type);
+                    let rt_ok = match (exp_rt, req_rt) {
+                        (Some(e), Some(r)) => e == r,
+                        (None, _) | (_, None) => true,
+                    };
+                    if !rt_ok || is64 != is_table64 || emin < min || !max_ok {
                         return Err("import table limits mismatch".into());
                     }
                     imported_tables.push((emin, emax, tptr));
@@ -901,7 +906,7 @@ fn run_wast_file(path: &Path) -> FileStats {
         env.globals.insert(("spectest".into(), "global_f64".into()), mk_g(ValType::F64, (666.6f64).to_bits() as i64));
         wasm_x32_runtime::clear_cross_mod_funcs();
         env.memories.insert(("spectest".into(), "memory".into()), (1, Some(2), false, core::ptr::null_mut()));
-        env.tables.insert(("spectest".into(), "table".into()), (10, Some(20), false, core::ptr::null_mut()));
+        env.tables.insert(("spectest".into(), "table".into()), (10, Some(20), false, Some(ResolvedRefType { nullable: true, heap: -16, type_hash: 0, is_func_concrete: false }), core::ptr::null_mut()));
     }
 
     for directive in wast.directives {
@@ -1054,19 +1059,19 @@ fn run_wast_file(path: &Path) -> FileStats {
                                     }
                                 }
                                 let mut imp_t = 0usize;
-                                let mut t_limits: Option<(u32, Option<u32>, bool)> = None;
+                                let mut t_limits: Option<(u32, Option<u32>, bool, Option<ResolvedRefType>)> = None;
                                 for imp in &kept_mut.module.imports {
-                                    if let ImportKind::Table { min, max, is_table64 } = imp.kind {
-                                        if imp_t == t_idx { t_limits = Some((min, max, is_table64)); break; }
+                                    if let ImportKind::Table { min, max, is_table64, elem_ref_type } = imp.kind {
+                                        if imp_t == t_idx { t_limits = Some((min, max, is_table64, resolve_ref_type(&kept_mut.module, elem_ref_type))); break; }
                                         imp_t += 1;
                                     }
                                 }
                                 if t_limits.is_none() {
                                     if let Some(lt) = t_idx.checked_sub(imp_t).and_then(|li| kept_mut.module.tables.get(li)) {
-                                        t_limits = Some((lt.min, lt.max, lt.is_table64));
+                                        t_limits = Some((lt.min, lt.max, lt.is_table64, resolve_ref_type(&kept_mut.module, lt.elem_ref_type)));
                                     }
                                 }
-                                if let Some((tmin, tmax, is64)) = t_limits {
+                                if let Some((tmin, tmax, is64, ert)) = t_limits {
                                     let tptr = if let Some(Some(sp)) = kept_mut._tables.shared_tables.get(t_idx).copied() {
                                         sp
                                     } else if let Some(tv) = kept_mut._tables.tables.get_mut(t_idx) {
@@ -1074,7 +1079,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                                     } else {
                                         core::ptr::null_mut()
                                     };
-                                    env.tables.insert((name.to_string(), kept_mut.module.name(exp.name).to_string()), (tmin, tmax, is64, tptr));
+                                    env.tables.insert((name.to_string(), kept_mut.module.name(exp.name).to_string()), (tmin, tmax, is64, ert, tptr));
                                 }
                             }
                             ExportKind::Tag(tag_idx) => {

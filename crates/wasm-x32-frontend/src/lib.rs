@@ -175,7 +175,7 @@ pub enum ImportKind {
     Func(TypeIdx),
     Memory(MemoryPlan),
     Global { val_type: ValType, ref_type: Option<RefTypeInfo>, mutable: bool },
-    Table { min: u32, max: Option<u32>, is_table64: bool },
+    Table { min: u32, max: Option<u32>, is_table64: bool, elem_ref_type: Option<RefTypeInfo> },
     Tag(TypeIdx),
 }
 
@@ -206,6 +206,7 @@ pub struct TablePlan {
     pub min: u32,
     pub max: Option<u32>,
     pub elem_type: u8,
+    pub elem_ref_type: Option<RefTypeInfo>,
     pub is_table64: bool,
     pub init_expr: Option<GlobalInitExpr>,
 }
@@ -727,9 +728,9 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             ImportKind::Func(TypeIdx(sr.read_u32_leb()?))
                         }
                         0x01 => {
-                            let _elem = sr.read_ref_type_byte()?;
+                            let (_, elem_ref_type) = sr.read_val_type_ex()?;
                             let (min, max, is_table64) = sr.read_limits_ex()?;
-                            ImportKind::Table { min, max, is_table64 }
+                            ImportKind::Table { min, max, is_table64, elem_ref_type }
                         }
                         0x02 => {
                             let (min_pages, max_pages, is_memory64) = sr.read_limits_ex()?;
@@ -781,7 +782,8 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                     } else {
                         false
                     };
-                    let elem_type = sr.read_ref_type_byte()?;
+                    let (_, elem_ref_type) = sr.read_val_type_ex()?;
+                    let elem_type = 0x70u8;
                     let (min, max, is_table64) = sr.read_limits_ex()?;
                     let init_expr = if has_init {
                         let op = sr.read_u8()?;
@@ -797,7 +799,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                     } else {
                         None
                     };
-                    info.tables.push(TablePlan { min, max, elem_type, is_table64, init_expr });
+                    info.tables.push(TablePlan { min, max, elem_type, elem_ref_type, is_table64, init_expr });
                 }
             }
             5 => {
