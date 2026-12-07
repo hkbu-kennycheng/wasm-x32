@@ -48,3 +48,13 @@ rustup target add x86_64-unknown-linux-gnux32
 cargo build --release --target x86_64-unknown-linux-gnux32 \
   -p wasm-x32-cli -p wasm-x32-spec -p wasm-x32-sightglass
 ```
+
+### Fully Static Linux x32 (`x86_64-unknown-linux-gnux32`)
+
+```bash
+sudo apt-get install -y g++-multilib
+rustup target add x86_64-unknown-linux-gnux32
+RUSTFLAGS="-C target-feature=+sse4.2,+popcnt,+bmi1,+bmi2,+crt-static -C relocation-model=static -C link-arg=-mx32 -C link-arg=-static" \
+  cargo build --release --target x86_64-unknown-linux-gnux32 \
+  --bin wasm-x32-cli --bin wasm-x32-spec
+```

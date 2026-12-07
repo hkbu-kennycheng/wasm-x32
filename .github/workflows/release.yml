@@ -21,15 +21,27 @@ jobs:
           - label: linux-x86_64-lp64
             target: x86_64-unknown-linux-gnu
             install_x32: false
+            install_musl: false
             is_static: false
+            static_rustflags: ""
           - label: linux-x86_64-static-musl
             target: x86_64-unknown-linux-musl
             install_x32: false
+            install_musl: true
             is_static: true
+            static_rustflags: "-C target-feature=+crt-static"
           - label: linux-x86_64-x32
             target: x86_64-unknown-linux-gnux32
             install_x32: true
+            install_musl: false
             is_static: false
+            static_rustflags: ""
+          - label: linux-x86_64-x32-static
+            target: x86_64-unknown-linux-gnux32
+            install_x32: true
+            install_musl: false
+            is_static: true
+            static_rustflags: "-C target-feature=+sse4.2,+popcnt,+bmi1,+bmi2,+crt-static -C relocation-model=static -C link-arg=-mx32 -C link-arg=-static"
     steps:
       - uses: actions/checkout@v4
 
@@ -42,7 +54,7 @@ jobs:
           rustup target add x86_64-unknown-linux-gnux32
 
       - name: Install musl static toolchain
-        if: matrix.is_static
+        if: matrix.install_musl
         shell: bash
         run: |
           sudo apt-get update
@@ -58,10 +70,10 @@ jobs:
             -p wasm-x32-spec \
             -p wasm-x32-sightglass
 
-      - name: Build fully static musl binaries
+      - name: Build fully static binaries
         if: matrix.is_static
         env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
+          RUSTFLAGS: ${{ matrix.static_rustflags }}
         shell: bash
         run: |
           cargo build --release --target ${{ matrix.target }} \
@@ -71,6 +83,9 @@ jobs:
             p="target/${{ matrix.target }}/release/${bin}"
             file "$p"
             file "$p" | grep -qE "statically linked|static-pie linked"
+            if [ "${{ matrix.install_x32 }}" = "true" ]; then
+              file "$p" | grep -q "ELF 32-bit LSB"
+            fi
             ! readelf -l "$p" | grep -q "INTERP"
             ! readelf -d "$p" | grep -q "(NEEDED)"
           done
@@ -113,12 +128,18 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Create GitHub Release
+      - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
-          gh release create "${GITHUB_REF_NAME}" release-assets/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "wasm-x32 ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "wasm-x32 ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

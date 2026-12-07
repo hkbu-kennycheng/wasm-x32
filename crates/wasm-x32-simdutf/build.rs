@@ -12,8 +12,10 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_ptr_width = env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let is_x32 = target_arch == "x86_64" && target_ptr_width == "32";
     let is_musl = target_env == "musl";
+    let is_crt_static = target_features.split(',').any(|f| f == "crt-static");
 
     let cxx = env::var("CXX").unwrap_or_else(|_| "g++".to_string());
     let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
@@ -33,6 +35,8 @@ fn main() {
         base_flags.push("-U_FORTIFY_SOURCE");
         base_flags.push("-D_FORTIFY_SOURCE=0");
         base_flags.push("-fno-stack-protector");
+    }
+    if is_musl || is_crt_static {
         base_flags.push("-fno-threadsafe-statics");
     }
 
@@ -65,7 +69,7 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=wasm_x32_simdutf_c");
-    if !is_musl {
+    if !is_musl && !is_crt_static {
         println!("cargo:rustc-link-lib=stdc++");
     }
 }
