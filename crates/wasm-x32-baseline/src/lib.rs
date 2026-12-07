@@ -1668,6 +1668,7 @@ pub fn compile_function(
                 // global.get (stride 16 bytes per global to support v128 + scalar + imported globals)
                 let idx = r.read_u32_leb()?;
                 let vt = module.global_type_of(idx).ok_or("global index out of bounds")?;
+                let idx = module.global_alias.get(idx as usize).copied().unwrap_or(idx);
                 #[cfg(target_pointer_width = "32")]
                 a.mov_rm32(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
                 #[cfg(target_pointer_width = "64")]
@@ -1692,6 +1693,7 @@ pub fn compile_function(
                 // global.set (stride 16 bytes)
                 let idx = r.read_u32_leb()?;
                 let vt = module.global_type_of(idx).ok_or("global index out of bounds")?;
+                let idx = module.global_alias.get(idx as usize).copied().unwrap_or(idx);
                 #[cfg(target_pointer_width = "32")]
                 a.mov_rm32(Gpr::R11, Gpr::R12, VMContext::OFF_GLOBALS_PTR);
                 #[cfg(target_pointer_width = "64")]

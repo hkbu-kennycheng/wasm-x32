@@ -109,7 +109,7 @@ impl SpecInstance {
         wasm: Vec<u8>,
         env: &mut RegisteredEnv,
     ) -> Result<Box<Self>, String> {
-        let module = parse_module(&wasm).map_err(|e| format!("parse_module: {}", e))?;
+        let mut module = parse_module(&wasm).map_err(|e| format!("parse_module: {}", e))?;
 
         let mut imported_func_ptrs: Vec<usize> = Vec::new();
         let mut imported_globals: Vec<(i64, i64)> = Vec::new();
@@ -143,9 +143,16 @@ impl SpecInstance {
                         return Err("import global type/mutability mismatch".into());
                     }
                     let gidx = imported_globals.len() as u32;
+                    let mut alias_target = gidx;
                     if !rg.live_ptr.is_null() {
+                        for (&prev_i, &prev_p) in &live_global_ptrs {
+                            if prev_p == rg.live_ptr && prev_i < alias_target {
+                                alias_target = prev_i;
+                            }
+                        }
                         live_global_ptrs.insert(gidx, rg.live_ptr);
                     }
+                    module.global_alias.push(alias_target);
                     if let Some((fptr, fhash)) = rg.foreign_func {
                         let base_funcs = module.num_imported_funcs as usize + module.bodies.len();
                         let new_fi = base_funcs + extra_foreign_funcs.len();
@@ -1100,11 +1107,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         match exp.kind {
                             ExportKind::Memory(mi) => {
                                 if let Some(m) = kept_mut.module.memories.get(mi.0 as usize) {
-                                    let mptr = if kept_mut.module.bodies.is_empty() && kept_mut.module.data_segments.is_empty() {
-                                        core::ptr::null_mut()
-                                    } else {
-                                        kept_mut._memories.get_mut(mi.0 as usize).map(|lm| lm as *mut LinearMemory).unwrap_or(core::ptr::null_mut())
-                                    };
+                                    let mptr = kept_mut._memories.get_mut(mi.0 as usize).map(|lm| lm as *mut LinearMemory).unwrap_or(core::ptr::null_mut());
                                     env.memories.insert((name.to_string(), kept_mut.module.name(exp.name).to_string()), (m.min_pages, m.max_pages, m.is_memory64, mptr));
                                 }
                             }
