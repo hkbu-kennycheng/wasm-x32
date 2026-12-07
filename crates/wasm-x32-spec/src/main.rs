@@ -939,12 +939,56 @@ fn run_wast_file(path: &Path) -> FileStats {
         }
     };
     let src_ref: &str = owned_src.as_deref().unwrap_or(&src);
+    let mut owned_src2: Option<String> = None;
+    let mut buf2_holder: Option<ParseBuffer<'_>> = None;
     let wast = match parser::parse::<Wast>(&buf) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("WAST PARSE FAIL {}: {}", path.display(), e);
-            stats.skipped += 1;
-            return stats;
+            if e.to_string().contains("confusing unicode") {
+                let mut escaped = String::with_capacity(src_ref.len() + 64);
+                let mut in_str = false;
+                let mut prev_bs = false;
+                for ch in src_ref.chars() {
+                    if in_str {
+                        if prev_bs { escaped.push(ch); prev_bs = false; continue; }
+                        if ch == '\\' { escaped.push(ch); prev_bs = true; continue; }
+                        if ch == '"' { in_str = false; escaped.push(ch); continue; }
+                        let u = ch as u32;
+                        if matches!(u, 0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069) {
+                            let mut utf8 = [0u8; 4];
+                            for &b in ch.encode_utf8(&mut utf8).as_bytes() {
+                                escaped.push_str(&format!("\\{:02x}", b));
+                            }
+                            continue;
+                        }
+                        escaped.push(ch);
+                    } else {
+                        if ch == '"' { in_str = true; }
+                        escaped.push(ch);
+                    }
+                }
+                owned_src2 = Some(escaped);
+                if let Ok(b2) = ParseBuffer::new(owned_src2.as_deref().unwrap()) {
+                    buf2_holder = Some(b2);
+                }
+                if let Some(ref b2) = buf2_holder {
+                    match parser::parse::<Wast>(b2) {
+                        Ok(w) => w,
+                        Err(e2) => {
+                            eprintln!("WAST PARSE FAIL {}: {}", path.display(), e2);
+                            stats.skipped += 1;
+                            return stats;
+                        }
+                    }
+                } else {
+                    stats.skipped += 1;
+                    return stats;
+                }
+            } else {
+                eprintln!("WAST PARSE FAIL {}: {}", path.display(), e);
+                stats.skipped += 1;
+                return stats;
+            }
         }
     };
 
@@ -1591,6 +1635,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         }
                     }
                 }
+                eprintln!("UNLINKABLE_SKIP {}", path.file_name().unwrap().to_string_lossy());
                 stats.skipped += 1;
             }
             _ => {
