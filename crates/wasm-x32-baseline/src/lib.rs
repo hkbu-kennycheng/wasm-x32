@@ -22,7 +22,7 @@
 use wasm_x32_asm::{Assembler, Cond, Gpr, Label, TrapCode, Xmm};
 use wasm_x32_frontend::{FuncIdx, ImportKind, ModuleInfo, ValType};
 use wasm_x32_frontend::{GcTypeDef, StorageType};
-use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_base_len, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_memory_size_n, wasm_x32_elem_drop, wasm_x32_resolve_call_indirect, wasm_x32_table_copy, wasm_x32_table_fill, wasm_x32_table_get, wasm_x32_table_grow, wasm_x32_table_init, wasm_x32_table_set, wasm_x32_table_size, wasm_x32_struct_new, wasm_x32_struct_new_default, wasm_x32_struct_get, wasm_x32_struct_set, wasm_x32_array_new, wasm_x32_array_new_fixed, wasm_x32_array_get, wasm_x32_array_set, wasm_x32_array_len, wasm_x32_array_fill, wasm_x32_array_copy, wasm_x32_array_new_data, wasm_x32_array_new_elem, wasm_x32_array_init_data, wasm_x32_array_init_elem, wasm_x32_ref_test, wasm_x32_exn_push, wasm_x32_exn_pop_n, wasm_x32_exn_copy_payload, wasm_x32_exn_get_ref, wasm_x32_throw, wasm_x32_throw_ref, ExecutableCode, VMContext};
+use wasm_x32_runtime::{wasm_x32_data_drop, wasm_x32_memory_copy, wasm_x32_memory_fill, wasm_x32_memory_base_len, wasm_x32_memory_grow, wasm_x32_memory_init, wasm_x32_memory_size_n, wasm_x32_elem_drop, wasm_x32_resolve_call_indirect, wasm_x32_multi_ret_store, wasm_x32_multi_ret_load, wasm_x32_table_copy, wasm_x32_table_fill, wasm_x32_table_get, wasm_x32_table_grow, wasm_x32_table_init, wasm_x32_table_set, wasm_x32_table_size, wasm_x32_struct_new, wasm_x32_struct_new_default, wasm_x32_struct_get, wasm_x32_struct_set, wasm_x32_array_new, wasm_x32_array_new_fixed, wasm_x32_array_get, wasm_x32_array_set, wasm_x32_array_len, wasm_x32_array_fill, wasm_x32_array_copy, wasm_x32_array_new_data, wasm_x32_array_new_elem, wasm_x32_array_init_data, wasm_x32_array_init_elem, wasm_x32_ref_test, wasm_x32_exn_push, wasm_x32_exn_pop_n, wasm_x32_exn_copy_payload, wasm_x32_exn_get_ref, wasm_x32_throw, wasm_x32_throw_ref, ExecutableCode, VMContext};
 use wasm_x32_simdutf::x32_simdutf_validate_utf8;
 
 mod simd;
@@ -603,9 +603,7 @@ pub fn compile_function(
     let fn_end = a.create_label();
     let fn_start = a.create_label();
     a.bind_label(fn_start);
-    if ftype.results.len() > 4
-        || (ftype.results.len() >= 2 && ftype.results.iter().any(|v| *v == ValType::V128))
-    {
+    if ftype.results.len() >= 2 && ftype.results.iter().any(|v| *v == ValType::V128) {
         return Err("multi-value function results >2 not supported".into());
     }
     let mut ctrl: Vec<ControlFrame> = vec![ControlFrame {
@@ -1233,9 +1231,7 @@ pub fn compile_function(
                     let callee_ty = module
                         .func_type_of(FuncIdx(target_fn))
                         .ok_or_else(|| format!("missing callee type for func {}", target_fn))?;
-                    if callee_ty.results.len() > 4
-                        || (callee_ty.results.len() >= 2 && callee_ty.results.iter().any(|v| matches!(v, ValType::V128)))
-                    {
+                    if callee_ty.results.len() >= 2 && callee_ty.results.iter().any(|v| matches!(v, ValType::V128)) {
                         return Err(format!("unsupported callee signature for func {}", target_fn));
                     }
                     callees.push(target_fn);
@@ -1285,6 +1281,16 @@ pub fn compile_function(
                         a.push(Gpr::Rdx);
                         a.push(Gpr::Rax);
                         2
+                    } else if callee_ty.results.len() > 4 {
+                        let nr = callee_ty.results.len();
+                        a.sub_ri64(Gpr::Rsp, (nr * 8) as i32);
+                        a.mov_rr64(Gpr::Rdi, Gpr::Rsp);
+                        a.mov_ri32(Gpr::Rsi, nr as i32);
+                        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                        a.call_external(wasm_x32_multi_ret_load as *const () as usize);
+                        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                        nr
                     } else {
                         let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
                         for &reg in &ret_regs[..callee_ty.results.len()] {
@@ -1390,9 +1396,7 @@ pub fn compile_function(
                     .types
                     .get(type_idx as usize)
                     .ok_or_else(|| format!("invalid call_indirect type {}", type_idx))?;
-                if callee_ty.results.len() > 4
-                    || (callee_ty.results.len() >= 2 && callee_ty.results.iter().any(|v| matches!(v, ValType::V128)))
-                {
+                if callee_ty.results.len() >= 2 && callee_ty.results.iter().any(|v| matches!(v, ValType::V128)) {
                     return Err(format!("unsupported call_indirect signature type {}", type_idx));
                 }
                 let type_hash = module.type_hashes.get(type_idx as usize).copied().unwrap_or_else(|| callee_ty.canonical_hash());
@@ -1446,6 +1450,16 @@ pub fn compile_function(
                     a.push(Gpr::Rdx);
                     a.push(Gpr::Rax);
                     2
+                } else if callee_ty.results.len() > 4 {
+                    let nr = callee_ty.results.len();
+                    a.sub_ri64(Gpr::Rsp, (nr * 8) as i32);
+                    a.mov_rr64(Gpr::Rdi, Gpr::Rsp);
+                    a.mov_ri32(Gpr::Rsi, nr as i32);
+                    a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+                    a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+                    a.call_external(wasm_x32_multi_ret_load as *const () as usize);
+                    a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+                    nr
                 } else {
                     let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
                     for &reg in &ret_regs[..callee_ty.results.len()] {
@@ -3592,7 +3606,7 @@ pub fn compile_function(
         }
     }
 
-    // Epilogue: pop return value into rax (if function returns a value)
+    // Epilogue: pop return value(s) into registers or TLS multi-return buffer
     if ftype.results.first() == Some(&ValType::V128) {
         a.pop(Gpr::Rax);
         a.pop(Gpr::Rdx);
@@ -3601,6 +3615,15 @@ pub fn compile_function(
         for &reg in ret_regs[..ftype.results.len()].iter().rev() {
             a.pop(reg);
         }
+    } else if ftype.results.len() > 4 {
+        let nr = ftype.results.len();
+        a.mov_rr64(Gpr::Rdi, Gpr::Rsp);
+        a.mov_ri32(Gpr::Rsi, nr as i32);
+        a.mov_rr64(Gpr::Rbx, Gpr::Rsp);
+        a.emit_u8(0x48); a.emit_u8(0x83); a.emit_u8(0xE4); a.emit_u8(0xF0);
+        a.call_external(wasm_x32_multi_ret_store as *const () as usize);
+        a.mov_rr64(Gpr::Rsp, Gpr::Rbx);
+        a.xor_rr32(Gpr::Rax, Gpr::Rax);
     } else {
         a.xor_rr32(Gpr::Rax, Gpr::Rax);
     }

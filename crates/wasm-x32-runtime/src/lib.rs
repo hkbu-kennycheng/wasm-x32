@@ -1076,6 +1076,46 @@ pub unsafe fn invoke_jit_args_raw(
     }
 }
 
+thread_local! {
+    static TLS_MULTI_RET: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_x32_multi_ret_store(stack_top: *const i64, count: usize) {
+    if stack_top.is_null() || count == 0 {
+        return;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(stack_top, count) };
+    TLS_MULTI_RET.with(|v| {
+        let mut buf = v.borrow_mut();
+        buf.clear();
+        buf.extend(slice.iter().rev().copied());
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_x32_multi_ret_load(stack_top: *mut i64, count: usize) {
+    if stack_top.is_null() || count == 0 {
+        return;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(stack_top, count) };
+    TLS_MULTI_RET.with(|v| {
+        let buf = v.borrow();
+        for (i, slot) in slice.iter_mut().enumerate() {
+            *slot = buf.get(count - 1 - i).copied().unwrap_or(0);
+        }
+    });
+}
+
+pub fn take_multi_ret(count: usize) -> Vec<i64> {
+    TLS_MULTI_RET.with(|v| {
+        let mut buf = v.borrow_mut();
+        let mut out = core::mem::take(&mut *buf);
+        out.resize(count, 0);
+        out
+    })
+}
+
 pub unsafe fn invoke_jit_args(
     entry_ptr: usize,
     vmctx: &mut VMContext,
