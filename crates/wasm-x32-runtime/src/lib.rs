@@ -1533,11 +1533,14 @@ pub extern "C" fn wasm_x32_ref_test(
     let u = val as u64;
     let is_i31 = (u & 0x4000_0000_0000_0000) != 0;
     let is_gc_obj = (u & GC_REF_TAG) != 0;
-    let is_func = !is_i31 && !is_gc_obj;
+    let is_exn = (u & EXN_REF_TAG) != 0;
+    let is_func = !is_i31 && !is_gc_obj && !is_exn;
 
     match target_ht {
-        // Bottom types: none (-15), nofunc (-14), noextern (-13) — never match non-null
-        -15 | -14 | -13 => 0,
+        // Bottom types: none (-15), nofunc (-14), noextern (-13), noexn (-12) — never match non-null
+        -15 | -14 | -13 | -12 => 0,
+        // exn (-23)
+        -23 => if is_exn { 1 } else { 0 },
         // func (-16)
         -16 => if is_func { 1 } else { 0 },
         // extern (-17)

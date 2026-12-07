@@ -437,6 +437,17 @@ impl ControlFrame {
 }
 
 /// Compile a single function in `module` using the Tier-1 single-pass baseline JIT.
+pub fn make_vmctx_wrapper(target_ptr: usize, vmctx_ptr: usize) -> Result<ExecutableCode, String> {
+    let mut a = Assembler::new();
+    a.push(Gpr::R12);
+    a.mov_ri64(Gpr::R12, vmctx_ptr as u64);
+    a.call_external(target_ptr);
+    a.pop(Gpr::R12);
+    a.ret();
+    a.finalize();
+    ExecutableCode::allocate_and_seal(&a.code, &a.traps, &a.relocs)
+}
+
 pub fn compile_function(
     wasm: &[u8],
     module: &ModuleInfo,

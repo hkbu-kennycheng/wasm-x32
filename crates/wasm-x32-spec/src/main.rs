@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use wasm_x32_baseline::{compile_function, CompileOptions, CompiledFunction};
+use wasm_x32_baseline::{compile_function, make_vmctx_wrapper, CompileOptions, CompiledFunction};
 use wasm_x32_frontend::{parse_module, ExportKind, FuncIdx, ImportKind, ModuleInfo, ValType};
 use wasm_x32_runtime::{invoke_jit_args, invoke_jit_args_v128, LinearMemory, RuntimeTables, VMContext};
 use wasm_x32_simdutf::SimdUtfHelperTable;
@@ -31,6 +31,7 @@ struct RegisteredEnv {
     memories: HashMap<(String, String), (u32, Option<u32>)>,
     tables: HashMap<(String, String), (u32, Option<u32>)>,
     tags: HashMap<(String, String), (u64, u64)>,
+    _trampolines: Vec<wasm_x32_runtime::ExecutableCode>,
 }
 
 struct SpecInstance {
@@ -682,7 +683,7 @@ fn run_wast_file(path: &Path) -> FileStats {
         env.memories.insert(("spectest".into(), "memory".into()), (1, Some(2)));
         env.tables.insert(("spectest".into(), "table".into()), (10, Some(20)));
     }
-    let mut _kept_instances: Vec<SpecInstance> = Vec::new();
+    let mut _kept_instances: Vec<Box<SpecInstance>> = Vec::new();
 
     for directive in wast.directives {
         match directive {
@@ -727,16 +728,24 @@ fn run_wast_file(path: &Path) -> FileStats {
                     current.as_ref().filter(|i| !i.has_mutable_state()).map(|i| i.wasm.clone())
                 };
                 if let Some(bytes) = src_wasm {
-                    if let Ok(kept) = SpecInstance::from_wasm(bytes, &env) {
+                    if let Ok(kept_raw) = SpecInstance::from_wasm(bytes, &env) {
+                        let kept = Box::new(kept_raw);
                         for (exp_name, &fi) in &kept.exports {
                             let is_leaf = matches!(
                                 kept.compiled.get(&fi.0),
                                 Some(Ok(cf)) if cf.callees.is_empty() && cf.indirect_type_hashes.is_empty()
                             );
                             if is_leaf {
-                                let ptr = kept._func_refs.get(fi.0 as usize).copied().unwrap_or(0);
+                                let mut ptr = kept._func_refs.get(fi.0 as usize).copied().unwrap_or(0);
                                 let hash = kept._tables.func_type_hashes.get(fi.0 as usize).copied().unwrap_or(0);
                                 if ptr != 0 {
+                                    let n_params = kept.module.func_type_of(fi).map(|ft| ft.params.len()).unwrap_or(99);
+                                    if !kept._tables.tag_ids.is_empty() && n_params <= 2 {
+                                        if let Ok(code) = make_vmctx_wrapper(ptr, (&kept.vmctx as *const VMContext) as usize) {
+                                            ptr = code.entry_ptr();
+                                            env._trampolines.push(code);
+                                        }
+                                    }
                                     env.funcs.insert((name.to_string(), exp_name.clone()), (ptr, hash));
                                 }
                             }
