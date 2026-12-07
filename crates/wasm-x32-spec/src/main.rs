@@ -966,7 +966,7 @@ fn validate_quote_wat_syntax(wat: &str) -> Result<(), &'static str> {
                 let trimmed = form.trim_start_matches('(').trim_start();
                 let is_import = trimmed.starts_with("import")
                     || form.contains("(import ")
-                    || form.contains("(import"");
+                    || form.contains("(import\"");
                 if seen_defined_tag && is_import {
                     return Err("import after tag");
                 }
