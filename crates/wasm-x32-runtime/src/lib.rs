@@ -231,7 +231,7 @@ pub struct LinearMemory {
     active_len: usize,
     reserved_len: usize, // includes MICRO_GUARD_SIZE
     max_pages: u32,
-    _va: VaReservation,
+    _va: Option<VaReservation>,
 }
 
 unsafe impl Send for LinearMemory {}
@@ -281,7 +281,7 @@ impl LinearMemory {
             active_len,
             reserved_len,
             max_pages: max_p,
-            _va: va,
+            _va: Some(va),
         })
     }
 
@@ -323,9 +323,10 @@ impl LinearMemory {
 
         if needed_reserved > self.reserved_len {
             let extra = (needed_reserved - self.reserved_len) as u32;
-            self._va
-                .extend(extra)
-                .map_err(|e| format!("VA budget exhausted on grow: {:?}", e))?;
+            if let Some(ref mut va) = self._va {
+                va.extend(extra)
+                    .map_err(|e| format!("VA budget exhausted on grow: {:?}", e))?;
+            }
             let new_ptr = unsafe {
                 mmap(
                     core::ptr::null_mut(),
@@ -382,9 +383,22 @@ impl LinearMemory {
     }
 }
 
+impl LinearMemory {
+    /// Creates a non-owning shared alias to the same mmap backing buffer.
+    pub unsafe fn shallow_alias(&self) -> Self {
+        Self {
+            base: self.base,
+            active_len: self.active_len,
+            reserved_len: self.reserved_len,
+            max_pages: self.max_pages,
+            _va: None,
+        }
+    }
+}
+
 impl Drop for LinearMemory {
     fn drop(&mut self) {
-        if !self.base.is_null() && self.reserved_len > 0 {
+        if self._va.is_some() && !self.base.is_null() && self.reserved_len > 0 {
             unsafe {
                 munmap(self.base as *mut c_void, self.reserved_len);
             }
@@ -1306,6 +1320,48 @@ pub struct RuntimeTables {
     pub type_supers: Vec<Option<u32>>,
     pub func_type_indices: Vec<u32>,
     pub tag_ids: Vec<u64>,
+    pub shared_tables: Vec<Option<*mut Vec<i64>>>,
+}
+
+pub const CROSS_FUNC_TAG: u64 = 0x0800_0000_0000_0000;
+
+thread_local! {
+    static TLS_CROSS_MOD_FUNCS: core::cell::RefCell<Vec<(usize, u64)>> = const { core::cell::RefCell::new(Vec::new()) };
+}
+
+pub fn register_cross_mod_func(ptr: usize, type_hash: u64) -> i64 {
+    TLS_CROSS_MOD_FUNCS.with(|v| {
+        let mut list = v.borrow_mut();
+        let id = list.len() as u64;
+        list.push((ptr, type_hash));
+        (CROSS_FUNC_TAG | id) as i64
+    })
+}
+
+pub fn clear_cross_mod_funcs() {
+    TLS_CROSS_MOD_FUNCS.with(|v| v.borrow_mut().clear());
+}
+
+impl RuntimeTables {
+    #[inline]
+    fn table_ref(&self, idx: usize) -> Option<&Vec<i64>> {
+        if let Some(Some(ptr)) = self.shared_tables.get(idx) {
+            if !ptr.is_null() {
+                return Some(unsafe { &**ptr });
+            }
+        }
+        self.tables.get(idx)
+    }
+
+    #[inline]
+    fn table_mut(&mut self, idx: usize) -> Option<&mut Vec<i64>> {
+        if let Some(Some(ptr)) = self.shared_tables.get(idx) {
+            if !ptr.is_null() {
+                return Some(unsafe { &mut **ptr });
+            }
+        }
+        self.tables.get_mut(idx)
+    }
 }
 
 pub const EXN_REF_TAG: u64 = 0x1000_0000_0000_0000;
@@ -1980,7 +2036,7 @@ pub extern "C" fn wasm_x32_table_get(
     let ctx = unsafe { &*vmctx };
     if ctx.tables_ptr == 0 { return 0; }
     let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
-    let Some(tbl) = rt.tables.get(table_idx as usize) else { return 0; };
+    let Some(tbl) = rt.table_ref(table_idx as usize) else { return 0; };
     let Some(&v) = tbl.get(idx as usize) else { return 0; };
     unsafe { *out_val = v; }
     1
@@ -1996,7 +2052,7 @@ pub extern "C" fn wasm_x32_table_set(
     let ctx = unsafe { &*vmctx };
     if ctx.tables_ptr == 0 { return 0; }
     let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
-    let Some(tbl) = rt.tables.get_mut(table_idx as usize) else { return 0; };
+    let Some(tbl) = rt.table_mut(table_idx as usize) else { return 0; };
     let Some(slot) = tbl.get_mut(idx as usize) else { return 0; };
     *slot = val;
     1
@@ -2007,7 +2063,7 @@ pub extern "C" fn wasm_x32_table_size(vmctx: *mut VMContext, table_idx: u32) -> 
     let ctx = unsafe { &*vmctx };
     if ctx.tables_ptr == 0 { return 0; }
     let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
-    rt.tables.get(table_idx as usize).map(|t| t.len() as u32).unwrap_or(0)
+    rt.table_ref(table_idx as usize).map(|t| t.len() as u32).unwrap_or(0)
 }
 
 pub extern "C" fn wasm_x32_table_grow(
@@ -2021,7 +2077,7 @@ pub extern "C" fn wasm_x32_table_grow(
     if ctx.tables_ptr == 0 { return -1; }
     let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
     let max_opt = rt.table_max.get(table_idx as usize).copied().flatten();
-    let Some(tbl) = rt.tables.get_mut(table_idx as usize) else { return -1; };
+    let Some(tbl) = rt.table_mut(table_idx as usize) else { return -1; };
     let old_len = tbl.len() as u64;
     let new_len = match old_len.checked_add(delta as u64) {
         Some(n) => n,
@@ -2050,7 +2106,7 @@ pub extern "C" fn wasm_x32_table_fill(
     let ctx = unsafe { &*vmctx };
     if ctx.tables_ptr == 0 { return 0; }
     let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
-    let Some(tbl) = rt.tables.get_mut(table_idx as usize) else { return 0; };
+    let Some(tbl) = rt.table_mut(table_idx as usize) else { return 0; };
     if (dst as u64) + (len as u64) > (tbl.len() as u64) {
         return 0;
     }
@@ -2072,8 +2128,8 @@ pub extern "C" fn wasm_x32_table_init(
     let ctx = unsafe { &*vmctx };
     if ctx.tables_ptr == 0 { return 0; }
     let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
-    let Some(elem) = rt.elem_segments.get(elem_idx as usize) else { return 0; };
-    let Some(tbl) = rt.tables.get_mut(table_idx as usize) else { return 0; };
+    let Some(elem) = rt.elem_segments.get(elem_idx as usize).cloned() else { return 0; };
+    let Some(tbl) = rt.table_mut(table_idx as usize) else { return 0; };
     if (src as u64) + (len as u64) > (elem.len() as u64) || (dst as u64) + (len as u64) > (tbl.len() as u64) {
         return 0;
     }
@@ -2107,8 +2163,8 @@ pub extern "C" fn wasm_x32_table_copy(
     if ctx.tables_ptr == 0 { return 0; }
     let rt = unsafe { &mut *(ctx.tables_ptr as *mut RuntimeTables) };
     let (Some(dt_len), Some(st_len)) = (
-        rt.tables.get(dst_tbl as usize).map(|t| t.len()),
-        rt.tables.get(src_tbl as usize).map(|t| t.len()),
+        rt.table_ref(dst_tbl as usize).map(|t| t.len()),
+        rt.table_ref(src_tbl as usize).map(|t| t.len()),
     ) else { return 0; };
     if (dst as u64) + (len as u64) > (dt_len as u64) || (src as u64) + (len as u64) > (st_len as u64) {
         return 0;
@@ -2116,12 +2172,8 @@ pub extern "C" fn wasm_x32_table_copy(
     let s = src as usize;
     let d = dst as usize;
     let n = len as usize;
-    if dst_tbl == src_tbl {
-        rt.tables[dst_tbl as usize].copy_within(s..s + n, d);
-    } else {
-        let tmp = rt.tables[src_tbl as usize][s..s + n].to_vec();
-        rt.tables[dst_tbl as usize][d..d + n].copy_from_slice(&tmp);
-    }
+    let tmp = rt.table_ref(src_tbl as usize).unwrap()[s..s + n].to_vec();
+    rt.table_mut(dst_tbl as usize).unwrap()[d..d + n].copy_from_slice(&tmp);
     1
 }
 
@@ -2139,13 +2191,26 @@ pub extern "C" fn wasm_x32_resolve_call_indirect(
         return 0;
     }
     let rt = unsafe { &*(ctx.tables_ptr as *const RuntimeTables) };
-    let Some(tbl) = rt.tables.get(table_idx as usize) else {
+    let Some(tbl) = rt.table_ref(table_idx as usize) else {
         return 0;
     };
     let Some(&raw_ref) = tbl.get(elem_idx as usize) else {
         return 0;
     };
-    if raw_ref < 0 || (raw_ref as u64) >= (rt.num_funcs as u64) {
+    if raw_ref < 0 {
+        return 0;
+    }
+    if ((raw_ref as u64) & CROSS_FUNC_TAG) != 0 {
+        let id = ((raw_ref as u64) & !CROSS_FUNC_TAG) as usize;
+        return TLS_CROSS_MOD_FUNCS.with(|v| {
+            let v = v.borrow();
+            match v.get(id) {
+                Some(&(ptr, h)) if h == expected_type_hash => ptr,
+                _ => 0,
+            }
+        });
+    }
+    if (raw_ref as u64) >= (rt.num_funcs as u64) {
         return 0;
     }
     let func_idx = raw_ref as u32;

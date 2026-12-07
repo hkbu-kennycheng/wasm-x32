@@ -80,8 +80,8 @@ struct RegisteredGlobal {
 struct RegisteredEnv {
     funcs: HashMap<(String, String), (usize, u64)>,
     globals: HashMap<(String, String), RegisteredGlobal>,
-    memories: HashMap<(String, String), (u32, Option<u32>, bool)>,
-    tables: HashMap<(String, String), (u32, Option<u32>, bool)>,
+    memories: HashMap<(String, String), (u32, Option<u32>, bool, *const LinearMemory)>,
+    tables: HashMap<(String, String), (u32, Option<u32>, bool, *mut Vec<i64>)>,
     tags: HashMap<(String, String), (u64, u64)>,
     _trampolines: Vec<wasm_x32_runtime::ExecutableCode>,
 }
@@ -106,7 +106,7 @@ struct SpecInstance {
 impl SpecInstance {
     fn from_wasm(
         wasm: Vec<u8>,
-        env: &RegisteredEnv,
+        env: &mut RegisteredEnv,
     ) -> Result<Self, String> {
         let module = parse_module(&wasm).map_err(|e| format!("parse_module: {}", e))?;
 
@@ -114,9 +114,9 @@ impl SpecInstance {
         let mut imported_globals: Vec<(i64, i64)> = Vec::new();
         let mut live_global_ptrs: HashMap<u32, *const i64> = HashMap::new();
         let mut extra_foreign_funcs: Vec<(usize, u64)> = Vec::new();
-        let mut imported_tables: Vec<(u32, Option<u32>)> = Vec::new();
+        let mut imported_tables: Vec<(u32, Option<u32>, *mut Vec<i64>)> = Vec::new();
         let mut tag_ids: Vec<u64> = Vec::new();
-        let mut imported_mems: Vec<(u32, Option<u32>)> = Vec::new();
+        let mut imported_mems: Vec<(u32, Option<u32>, *const LinearMemory)> = Vec::new();
         for imp in &module.imports {
             let key = (module.name(imp.module).to_string(), module.name(imp.field).to_string());
             match imp.kind {
@@ -155,7 +155,7 @@ impl SpecInstance {
                     }
                 }
                 ImportKind::Memory(plan) => {
-                    let Some(&(emin, emax, is64)) = env.memories.get(&key) else {
+                    let Some(&(emin, emax, is64, mptr)) = env.memories.get(&key) else {
                         return Err(format!("unresolved memory import {:?}.{:?}", key.0, key.1));
                     };
                     let max_ok = match (plan.max_pages, emax) {
@@ -166,10 +166,10 @@ impl SpecInstance {
                     if is64 != plan.is_memory64 || emin < plan.min_pages || !max_ok {
                         return Err("import memory limits mismatch".into());
                     }
-                    imported_mems.push((emin, emax));
+                    imported_mems.push((emin, emax, mptr));
                 }
                 ImportKind::Table { min, max, is_table64 } => {
-                    let Some(&(emin, emax, is64)) = env.tables.get(&key) else {
+                    let Some(&(emin, emax, is64, tptr)) = env.tables.get(&key) else {
                         return Err(format!("unresolved table import {:?}.{:?}", key.0, key.1));
                     };
                     let max_ok = match (max, emax) {
@@ -180,7 +180,7 @@ impl SpecInstance {
                     if is64 != is_table64 || emin < min || !max_ok {
                         return Err("import table limits mismatch".into());
                     }
-                    imported_tables.push((emin, emax));
+                    imported_tables.push((emin, emax, tptr));
                 }
                 ImportKind::Tag(ti) => {
                     let Some(&(exp_tag_id, exp_hash)) = env.tags.get(&key) else {
@@ -212,11 +212,15 @@ impl SpecInstance {
         }
         let mut mems_vec: Vec<LinearMemory> = Vec::with_capacity(module.memories.len());
         for (mi, plan) in module.memories.iter().enumerate() {
-            let (min_p, max_p) = imported_mems
-                .get(mi)
-                .copied()
-                .unwrap_or((plan.min_pages, plan.max_pages));
-            mems_vec.push(LinearMemory::new(min_p, max_p)?);
+            if let Some(&(min_p, max_p, mptr)) = imported_mems.get(mi) {
+                if !mptr.is_null() {
+                    mems_vec.push(unsafe { (*mptr).shallow_alias() });
+                } else {
+                    mems_vec.push(LinearMemory::new(min_p, max_p)?);
+                }
+            } else {
+                mems_vec.push(LinearMemory::new(plan.min_pages, plan.max_pages)?);
+            }
         }
         let mut memories = Box::new(mems_vec);
         let mut data_segs_vec: Vec<Vec<u8>> = Vec::with_capacity(module.data_segments.len());
@@ -353,9 +357,14 @@ impl SpecInstance {
             }
             compiled.insert(fi, res);
         }
+        let mut shared_tables: Vec<Option<*mut Vec<i64>>> = imported_tables
+            .iter()
+            .map(|&(_, _, tptr)| if tptr.is_null() { None } else { Some(tptr) })
+            .chain(module.tables.iter().map(|_| None))
+            .collect();
         let mut tables_vec: Vec<Vec<i64>> = imported_tables
             .iter()
-            .map(|&(min, _)| vec![-1i64; min as usize])
+            .map(|&(min, _, tptr)| if tptr.is_null() { vec![-1i64; min as usize] } else { Vec::new() })
             .chain(module.tables.iter().map(|t| {
                 let fill_val = t.init_expr.as_ref()
                     .and_then(|expr| eval_gc_expr(expr, &globals, &mut gc_heap))
@@ -363,27 +372,6 @@ impl SpecInstance {
                 vec![fill_val; t.min as usize]
             }))
             .collect();
-        let mut elem_segs_rt: Vec<Vec<i64>> = Vec::with_capacity(module.elem_segments.len());
-        for es in &module.elem_segments {
-            let evaluated: Vec<i64> = es.items.iter()
-                .map(|expr| eval_gc_expr(expr, &globals, &mut gc_heap).unwrap_or(-1i64))
-                .collect();
-            if es.is_passive {
-                elem_segs_rt.push(evaluated);
-            } else {
-                let Some(tbl) = tables_vec.get_mut(es.table_idx as usize) else {
-                    return Err("active elem segment table out of bounds".into());
-                };
-                let start = es.offset as usize;
-                if start.saturating_add(evaluated.len()) > tbl.len() {
-                    return Err("active elem segment out of bounds".into());
-                }
-                for (i, &val) in evaluated.iter().enumerate() {
-                    tbl[start + i] = val;
-                }
-                elem_segs_rt.push(Vec::new());
-            }
-        }
         let mut func_type_hashes = vec![0u64; total_funcs];
         let mut func_type_indices = vec![u32::MAX; total_funcs];
         let mut imp_f = 0usize;
@@ -411,7 +399,7 @@ impl SpecInstance {
         }
         let table_max = imported_tables
             .iter()
-            .map(|&(_, max)| max)
+            .map(|&(_, max, _)| max)
             .chain(module.tables.iter().map(|t| t.max))
             .collect();
         let mut type_hashes: Vec<u64> = Vec::with_capacity(module.types.len());
@@ -449,6 +437,59 @@ impl SpecInstance {
             };
             type_hashes.push(h);
         }
+        let mut elem_segs_rt: Vec<Vec<i64>> = Vec::with_capacity(module.elem_segments.len());
+        let mut elem_oob = false;
+        let mut wrote_shared_elem = false;
+        for es in &module.elem_segments {
+            let evaluated: Vec<i64> = es.items.iter()
+                .map(|expr| eval_gc_expr(expr, &globals, &mut gc_heap).unwrap_or(-1i64))
+                .collect();
+            if es.is_passive {
+                elem_segs_rt.push(evaluated);
+            } else {
+                let ti = es.table_idx as usize;
+                let shared_ptr = shared_tables.get(ti).copied().flatten();
+                let tbl: &mut Vec<i64> = if let Some(sp) = shared_ptr {
+                    unsafe { &mut *sp }
+                } else if let Some(t) = tables_vec.get_mut(ti) {
+                    t
+                } else {
+                    elem_oob = true;
+                    break;
+                };
+                let start = es.offset as usize;
+                if start.saturating_add(evaluated.len()) > tbl.len() {
+                    elem_oob = true;
+                    break;
+                }
+                for (i, &val) in evaluated.iter().enumerate() {
+                    if shared_ptr.is_some() && val >= 0 && (val as usize) < func_refs.len() {
+                        let fi = val as usize;
+                        let raw_ptr = func_refs[fi];
+                        let fhash = func_type_hashes.get(fi).copied().unwrap_or(0);
+                        if raw_ptr != 0 {
+                            tbl[start + i] = wasm_x32_runtime::register_cross_mod_func(raw_ptr, fhash);
+                            wrote_shared_elem = true;
+                        } else {
+                            tbl[start + i] = val;
+                        }
+                    } else {
+                        tbl[start + i] = val;
+                    }
+                }
+                elem_segs_rt.push(Vec::new());
+            }
+        }
+        if elem_oob {
+            if wrote_shared_elem {
+                for (_, res) in compiled.into_iter() {
+                    if let Ok(cf) = res {
+                        env._trampolines.push(cf.code);
+                    }
+                }
+            }
+            return Err("active elem segment out of bounds".into());
+        }
         let mut rt_tables = Box::new(RuntimeTables {
             tables: tables_vec,
             table_max,
@@ -461,6 +502,7 @@ impl SpecInstance {
             type_supers: module.type_supers.clone(),
             func_type_indices,
             tag_ids,
+            shared_tables,
         });
         let simdutf = Box::new(SimdUtfHelperTable::resolve());
         let mut vmctx = VMContext::new(memories.first(), globals_ptr, &*simdutf);
@@ -497,6 +539,13 @@ impl SpecInstance {
                 return Err("start func uncompiled".into());
             }
             if let Err(trap) = unsafe { invoke_jit_args(ptr, &mut inst.vmctx, &[]) } {
+                if wrote_shared_elem {
+                    for (_, res) in inst.compiled.into_iter() {
+                        if let Ok(cf) = res {
+                            env._trampolines.push(cf.code);
+                        }
+                    }
+                }
                 return Err(format!("start trap: {:?}", trap));
             }
         }
@@ -833,8 +882,9 @@ fn run_wast_file(path: &Path) -> FileStats {
         env.globals.insert(("spectest".into(), "global_i64".into()), mk_g(ValType::I64, 666i64));
         env.globals.insert(("spectest".into(), "global_f32".into()), mk_g(ValType::F32, (666.6f32).to_bits() as i64));
         env.globals.insert(("spectest".into(), "global_f64".into()), mk_g(ValType::F64, (666.6f64).to_bits() as i64));
-        env.memories.insert(("spectest".into(), "memory".into()), (1, Some(2), false));
-        env.tables.insert(("spectest".into(), "table".into()), (10, Some(20), false));
+        wasm_x32_runtime::clear_cross_mod_funcs();
+        env.memories.insert(("spectest".into(), "memory".into()), (1, Some(2), false, core::ptr::null()));
+        env.tables.insert(("spectest".into(), "table".into()), (10, Some(20), false, core::ptr::null_mut()));
     }
 
     for directive in wast.directives {
@@ -845,7 +895,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                     _ => None,
                 };
                 match qwat.encode() {
-                    Ok(bytes) => match SpecInstance::from_wasm(bytes, &env) {
+                    Ok(bytes) => match SpecInstance::from_wasm(bytes, &mut env) {
                         Ok(inst) => {
                             let idx = instances.len();
                             instances.push(Box::new(inst));
@@ -949,28 +999,73 @@ fn run_wast_file(path: &Path) -> FileStats {
                             });
                         }
                     }
-                    for exp in &kept.module.exports {
+                    let kept_mut = &mut instances[idx];
+                    for exp in &kept_mut.module.exports {
                         match exp.kind {
                             ExportKind::Memory(mi) => {
-                                if kept.module.bodies.is_empty() && kept.module.data_segments.is_empty() {
-                                    if let Some(m) = kept.module.memories.get(mi.0 as usize) {
-                                        env.memories.insert((name.to_string(), kept.module.name(exp.name).to_string()), (m.min_pages, m.max_pages, m.is_memory64));
-                                    }
+                                if let Some(m) = kept_mut.module.memories.get(mi.0 as usize) {
+                                    let mptr = if kept_mut.module.bodies.is_empty() && kept_mut.module.data_segments.is_empty() {
+                                        core::ptr::null()
+                                    } else {
+                                        kept_mut._memories.get(mi.0 as usize).map(|lm| lm as *const LinearMemory).unwrap_or(core::ptr::null())
+                                    };
+                                    env.memories.insert((name.to_string(), kept_mut.module.name(exp.name).to_string()), (m.min_pages, m.max_pages, m.is_memory64, mptr));
                                 }
                             }
                             ExportKind::Table(ti) => {
-                                if kept.module.bodies.is_empty() && kept.module.elem_segments.is_empty() {
-                                    if let Some(t) = kept.module.tables.get(ti.0 as usize) {
-                                        env.tables.insert((name.to_string(), kept.module.name(exp.name).to_string()), (t.min, t.max, t.is_table64));
+                                let t_idx = ti.0 as usize;
+                                // Convert existing local func indices in exported table to CROSS_FUNC_TAG
+                                let vmctx_addr = (&kept_mut.vmctx as *const VMContext) as usize;
+                                if let Some(tbl) = kept_mut._tables.tables.get_mut(t_idx) {
+                                    for slot in tbl.iter_mut() {
+                                        let v = *slot;
+                                        if v >= 0 && ((v as u64) & wasm_x32_runtime::CROSS_FUNC_TAG) == 0 && (v as usize) < kept_mut._func_refs.len() {
+                                            let fi = v as usize;
+                                            let raw_ptr = kept_mut._func_refs[fi];
+                                            let fhash = kept_mut._tables.func_type_hashes.get(fi).copied().unwrap_or(0);
+                                            if raw_ptr != 0 {
+                                                let wptr = if let Ok(code) = make_vmctx_wrapper(raw_ptr, vmctx_addr) {
+                                                    let ep = code.entry_ptr();
+                                                    env._trampolines.push(code);
+                                                    ep
+                                                } else {
+                                                    raw_ptr
+                                                };
+                                                *slot = wasm_x32_runtime::register_cross_mod_func(wptr, fhash);
+                                            }
+                                        }
                                     }
+                                }
+                                let mut imp_t = 0usize;
+                                let mut t_limits: Option<(u32, Option<u32>, bool)> = None;
+                                for imp in &kept_mut.module.imports {
+                                    if let ImportKind::Table { min, max, is_table64 } = imp.kind {
+                                        if imp_t == t_idx { t_limits = Some((min, max, is_table64)); break; }
+                                        imp_t += 1;
+                                    }
+                                }
+                                if t_limits.is_none() {
+                                    if let Some(lt) = t_idx.checked_sub(imp_t).and_then(|li| kept_mut.module.tables.get(li)) {
+                                        t_limits = Some((lt.min, lt.max, lt.is_table64));
+                                    }
+                                }
+                                if let Some((tmin, tmax, is64)) = t_limits {
+                                    let tptr = if let Some(Some(sp)) = kept_mut._tables.shared_tables.get(t_idx).copied() {
+                                        sp
+                                    } else if let Some(tv) = kept_mut._tables.tables.get_mut(t_idx) {
+                                        tv as *mut Vec<i64>
+                                    } else {
+                                        core::ptr::null_mut()
+                                    };
+                                    env.tables.insert((name.to_string(), kept_mut.module.name(exp.name).to_string()), (tmin, tmax, is64, tptr));
                                 }
                             }
                             ExportKind::Tag(tag_idx) => {
-                                if let Some(&tid) = kept._tables.tag_ids.get(tag_idx as usize) {
+                                if let Some(&tid) = kept_mut._tables.tag_ids.get(tag_idx as usize) {
                                     let mut th = 0u64;
                                     let mut imp_t = 0u32;
                                     let mut found_ti = None;
-                                    for imp in &kept.module.imports {
+                                    for imp in &kept_mut.module.imports {
                                         if let ImportKind::Tag(ti) = imp.kind {
                                             if imp_t == tag_idx { found_ti = Some(ti.0); break; }
                                             imp_t += 1;
@@ -978,13 +1073,13 @@ fn run_wast_file(path: &Path) -> FileStats {
                                     }
                                     if found_ti.is_none() {
                                         if let Some(li) = tag_idx.checked_sub(imp_t) {
-                                            found_ti = kept.module.tags.get(li as usize).map(|t| t.0);
+                                            found_ti = kept_mut.module.tags.get(li as usize).map(|t| t.0);
                                         }
                                     }
                                     if let Some(ti) = found_ti {
-                                        th = tag_type_hash(&kept.module, ti);
+                                        th = tag_type_hash(&kept_mut.module, ti);
                                     }
-                                    env.tags.insert((name.to_string(), kept.module.name(exp.name).to_string()), (tid, th));
+                                    env.tags.insert((name.to_string(), kept_mut.module.name(exp.name).to_string()), (tid, th));
                                 }
                             }
                             _ => {}
@@ -1156,7 +1251,7 @@ fn run_wast_file(path: &Path) -> FileStats {
             WastDirective::AssertTrap { span, exec, message } => {
                 if let WastExecute::Wat(mut wat) = exec {
                     if let Ok(bytes) = wat.encode() {
-                        match SpecInstance::from_wasm(bytes, &env) {
+                        match SpecInstance::from_wasm(bytes, &mut env) {
                             Err(e) if e.contains("out of bounds") || e.contains("start trap:") => {
                                 stats.passed += 1;
                                 continue;
@@ -1338,7 +1433,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                     let mut validator =
                         wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::WASM3);
                     if validator.validate_all(&bytes).is_ok() {
-                        match SpecInstance::from_wasm(bytes, &env) {
+                        match SpecInstance::from_wasm(bytes, &mut env) {
                             Err(e)
                                 if e.contains("unresolved")
                                     || e.contains("mismatch")
