@@ -1234,25 +1234,37 @@ pub fn compile_function(
                         .func_type_of(FuncIdx(target_fn))
                         .ok_or_else(|| format!("missing callee type for func {}", target_fn))?;
                     if callee_ty.results.len() > 4
-                        || callee_ty.params.iter().any(|v| matches!(v, ValType::V128))
-                        || callee_ty.results.iter().any(|v| matches!(v, ValType::V128))
+                        || (callee_ty.results.len() >= 2 && callee_ty.results.iter().any(|v| matches!(v, ValType::V128)))
                     {
                         return Err(format!("unsupported callee signature for func {}", target_fn));
                     }
                     callees.push(target_fn);
-                    let n = callee_ty.params.len();
-                    if n == 1 {
-                        a.pop(Gpr::Rdi);
-                    } else if n == 2 {
-                        a.pop(Gpr::Rsi);
-                        a.pop(Gpr::Rdi);
-                    } else if n > 2 {
-                        a.mov_rm64(Gpr::Rdi, Gpr::Rsp, ((n - 1) * 8) as i32);
-                        a.mov_rm64(Gpr::Rsi, Gpr::Rsp, ((n - 2) * 8) as i32);
-                        for j in 0..(n - 2) {
-                            a.mov_rm64(Gpr::Rax, Gpr::Rsp, (2 * j * 8) as i32);
+                    let n_slots: usize = callee_ty.params.iter().map(|v| if *v == ValType::V128 { 2 } else { 1 }).sum();
+                    let mut slot_offs = vec![0i32; n_slots];
+                    let mut si = n_slots;
+                    let mut rsp_off = 0i32;
+                    for &pt in callee_ty.params.iter().rev() {
+                        if pt == ValType::V128 {
+                            si -= 2;
+                            slot_offs[si] = rsp_off;
+                            slot_offs[si + 1] = rsp_off + 8;
+                            rsp_off += 16;
+                        } else {
+                            si -= 1;
+                            slot_offs[si] = rsp_off;
+                            rsp_off += 8;
+                        }
+                    }
+                    if n_slots == 1 {
+                        a.mov_rm64(Gpr::Rdi, Gpr::Rsp, slot_offs[0]);
+                    } else if n_slots >= 2 {
+                        let extra = n_slots - 2;
+                        for (pushed, j) in (2..n_slots).rev().enumerate() {
+                            a.mov_rm64(Gpr::Rax, Gpr::Rsp, slot_offs[j] + (pushed as i32) * 8);
                             a.push(Gpr::Rax);
                         }
+                        a.mov_rm64(Gpr::Rdi, Gpr::Rsp, slot_offs[0] + (extra as i32) * 8);
+                        a.mov_rm64(Gpr::Rsi, Gpr::Rsp, slot_offs[1] + (extra as i32) * 8);
                     }
                     #[cfg(target_pointer_width = "32")]
                     {
@@ -1265,14 +1277,22 @@ pub fn compile_function(
                         a.mov_rm64(Gpr::R11, Gpr::R11, (target_fn as i32) * 8);
                     }
                     a.call_reg(Gpr::R11);
-                    if n > 2 {
-                        a.add_ri64(Gpr::Rsp, ((2 * n - 2) * 8) as i32);
+                    if n_slots > 0 {
+                        let pop_words = n_slots + n_slots.saturating_sub(2);
+                        a.add_ri64(Gpr::Rsp, (pop_words * 8) as i32);
                     }
-                    let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
-                    for &reg in &ret_regs[..callee_ty.results.len()] {
-                        a.push(reg);
-                    }
-                    stack_height = stack_height.saturating_sub(n) + callee_ty.results.len();
+                    let n_ret_slots: usize = if callee_ty.results.first() == Some(&ValType::V128) {
+                        a.push(Gpr::Rdx);
+                        a.push(Gpr::Rax);
+                        2
+                    } else {
+                        let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
+                        for &reg in &ret_regs[..callee_ty.results.len()] {
+                            a.push(reg);
+                        }
+                        callee_ty.results.len()
+                    };
+                    stack_height = stack_height.saturating_sub(n_slots) + n_ret_slots;
                 } else {
                     return Err(format!("unsupported direct call target {}", target_fn));
                 }
@@ -1371,8 +1391,7 @@ pub fn compile_function(
                     .get(type_idx as usize)
                     .ok_or_else(|| format!("invalid call_indirect type {}", type_idx))?;
                 if callee_ty.results.len() > 4
-                    || callee_ty.params.iter().any(|v| matches!(v, ValType::V128))
-                    || callee_ty.results.iter().any(|v| matches!(v, ValType::V128))
+                    || (callee_ty.results.len() >= 2 && callee_ty.results.iter().any(|v| matches!(v, ValType::V128)))
                 {
                     return Err(format!("unsupported call_indirect signature type {}", type_idx));
                 }
@@ -1391,29 +1410,50 @@ pub fn compile_function(
                 a.jcc(Cond::E, trap_indirect);
                 need_indirect_stub = true;
                 a.mov_rr64(Gpr::R10, Gpr::Rax);
-                let n = callee_ty.params.len();
-                if n == 1 {
-                    a.pop(Gpr::Rdi);
-                } else if n == 2 {
-                    a.pop(Gpr::Rsi);
-                    a.pop(Gpr::Rdi);
-                } else if n > 2 {
-                    a.mov_rm64(Gpr::Rdi, Gpr::Rsp, ((n - 1) * 8) as i32);
-                    a.mov_rm64(Gpr::Rsi, Gpr::Rsp, ((n - 2) * 8) as i32);
-                    for j in 0..(n - 2) {
-                        a.mov_rm64(Gpr::Rax, Gpr::Rsp, (2 * j * 8) as i32);
-                        a.push(Gpr::Rax);
+                let n_slots: usize = callee_ty.params.iter().map(|v| if *v == ValType::V128 { 2 } else { 1 }).sum();
+                let mut slot_offs = vec![0i32; n_slots];
+                let mut si = n_slots;
+                let mut rsp_off = 0i32;
+                for &pt in callee_ty.params.iter().rev() {
+                    if pt == ValType::V128 {
+                        si -= 2;
+                        slot_offs[si] = rsp_off;
+                        slot_offs[si + 1] = rsp_off + 8;
+                        rsp_off += 16;
+                    } else {
+                        si -= 1;
+                        slot_offs[si] = rsp_off;
+                        rsp_off += 8;
                     }
                 }
+                if n_slots == 1 {
+                    a.mov_rm64(Gpr::Rdi, Gpr::Rsp, slot_offs[0]);
+                } else if n_slots >= 2 {
+                    let extra = n_slots - 2;
+                    for (pushed, j) in (2..n_slots).rev().enumerate() {
+                        a.mov_rm64(Gpr::Rax, Gpr::Rsp, slot_offs[j] + (pushed as i32) * 8);
+                        a.push(Gpr::Rax);
+                    }
+                    a.mov_rm64(Gpr::Rdi, Gpr::Rsp, slot_offs[0] + (extra as i32) * 8);
+                    a.mov_rm64(Gpr::Rsi, Gpr::Rsp, slot_offs[1] + (extra as i32) * 8);
+                }
                 a.call_reg(Gpr::R10);
-                if n > 2 {
-                    a.add_ri64(Gpr::Rsp, ((2 * n - 2) * 8) as i32);
+                if n_slots > 0 {
+                    let pop_words = n_slots + n_slots.saturating_sub(2);
+                    a.add_ri64(Gpr::Rsp, (pop_words * 8) as i32);
                 }
-                let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
-                for &reg in &ret_regs[..callee_ty.results.len()] {
-                    a.push(reg);
-                }
-                stack_height = stack_height.saturating_sub(n + 1) + callee_ty.results.len();
+                let n_ret_slots: usize = if callee_ty.results.first() == Some(&ValType::V128) {
+                    a.push(Gpr::Rdx);
+                    a.push(Gpr::Rax);
+                    2
+                } else {
+                    let ret_regs = [Gpr::Rax, Gpr::Rdx, Gpr::Rcx, Gpr::R8];
+                    for &reg in &ret_regs[..callee_ty.results.len()] {
+                        a.push(reg);
+                    }
+                    callee_ty.results.len()
+                };
+                stack_height = stack_height.saturating_sub(n_slots + 1) + n_ret_slots;
             }
             0x13 => {
                 // return_call_indirect type_idx table_idx

@@ -594,7 +594,9 @@ impl SpecInstance {
             if !visited.insert(fi) {
                 continue;
             }
-            if fi < self.module.num_imported_funcs {
+            if fi < self.module.num_imported_funcs
+                || (fi as usize) >= (self.module.num_imported_funcs as usize + self.module.bodies.len())
+            {
                 if self._func_refs.get(fi as usize).copied().unwrap_or(0) != 0 {
                     continue;
                 }
