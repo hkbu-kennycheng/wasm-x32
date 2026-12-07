@@ -910,13 +910,21 @@ fn run_wast_file(path: &Path) -> FileStats {
         stats.skipped += 1;
         return stats;
     };
-    let Ok(buf) = ParseBuffer::new(&src) else {
-        stats.skipped += 1;
-        return stats;
+    let buf = match ParseBuffer::new(&src) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("PARSEBUF FAIL {}: {}", path.display(), e);
+            stats.skipped += 1;
+            return stats;
+        }
     };
-    let Ok(wast) = parser::parse::<Wast>(&buf) else {
-        stats.skipped += 1;
-        return stats;
+    let wast = match parser::parse::<Wast>(&buf) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("WAST PARSE FAIL {}: {}", path.display(), e);
+            stats.skipped += 1;
+            return stats;
+        }
     };
 
     let mut instances: Vec<Box<SpecInstance>> = Vec::new();
@@ -1447,6 +1455,8 @@ fn run_wast_file(path: &Path) -> FileStats {
                             stats.passed += 1;
                         } else if is_quote_wat {
                             // WAT text-syntax rule accepted by wast parser (not a binary validation failure)
+                            let (line, _) = span.linecol_in(&src);
+                            eprintln!("QUOTE_SKIP {}:{} ({})", path.file_name().unwrap().to_string_lossy(), line + 1, message);
                             stats.skipped += 1;
                         } else {
                             let (line, _) = span.linecol_in(&src);
