@@ -915,6 +915,8 @@ fn run_wast_file(path: &Path) -> FileStats {
     let mut instances: Vec<Box<SpecInstance>> = Vec::new();
     let mut current: Option<usize> = None;
     let mut named: HashMap<String, usize> = HashMap::new();
+    let mut definitions: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut last_definition: Option<Vec<u8>> = None;
     let mut env = RegisteredEnv::default();
     {
         extern "C" fn spectest_noop() {}
@@ -979,6 +981,42 @@ fn run_wast_file(path: &Path) -> FileStats {
                             }
                         }
                     }
+                }
+            }
+            WastDirective::ModuleDefinition(mut qwat) => {
+                let id_name = match &qwat {
+                    QuoteWat::Wat(Wat::Module(m)) => m.id.map(|id| id.name().to_string()),
+                    _ => None,
+                };
+                if let Ok(bytes) = qwat.encode() {
+                    if let Some(n) = id_name {
+                        definitions.insert(n, bytes.clone());
+                    }
+                    last_definition = Some(bytes);
+                }
+            }
+            WastDirective::ModuleInstance { instance, module, .. } => {
+                let bytes_opt = if let Some(m) = module {
+                    definitions.get(m.name()).cloned()
+                } else {
+                    last_definition.clone()
+                };
+                if let Some(bytes) = bytes_opt {
+                    match SpecInstance::from_wasm(bytes, &mut env) {
+                        Ok(inst) => {
+                            let idx = instances.len();
+                            instances.push(inst);
+                            if let Some(id) = instance {
+                                named.insert(id.name().to_string(), idx);
+                            }
+                            current = Some(idx);
+                        }
+                        Err(_) => {
+                            current = None;
+                        }
+                    }
+                } else {
+                    current = None;
                 }
             }
             WastDirective::Register { name, module, .. } => {
