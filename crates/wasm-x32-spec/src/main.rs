@@ -1096,7 +1096,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         stats.failed += 1;
                         if stats.failures.len() < 10 {
                             stats.failures.push(format!(
-                                "line {}: invoke "{}" expected exception, got trap {:?}",
+                                "line {}: invoke \"{}\" expected exception, got trap {:?}",
                                 line + 1,
                                 invoke.name,
                                 other
@@ -1108,7 +1108,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         stats.failed += 1;
                         if stats.failures.len() < 10 {
                             stats.failures.push(format!(
-                                "line {}: invoke "{}" expected exception, got value {}",
+                                "line {}: invoke \"{}\" expected exception, got value {}",
                                 line + 1,
                                 invoke.name,
                                 val
@@ -1120,7 +1120,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                         stats.failed += 1;
                         if stats.failures.len() < 10 {
                             stats.failures.push(format!(
-                                "line {}: invoke "{}" expected exception, got value",
+                                "line {}: invoke \"{}\" expected exception, got value",
                                 line + 1,
                                 invoke.name
                             ));
