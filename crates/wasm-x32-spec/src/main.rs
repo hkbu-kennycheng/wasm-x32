@@ -488,7 +488,7 @@ impl SpecInstance {
         for (ti, start, evaluated) in active_elems {
             let shared_ptr = inst._tables.shared_tables.get(ti).copied().flatten();
             let tbl_len = if let Some(sp) = shared_ptr {
-                unsafe { (*sp).len() }
+                unsafe { (&*sp).len() }
             } else if let Some(t) = inst._tables.tables.get(ti) {
                 t.len()
             } else {
@@ -521,7 +521,7 @@ impl SpecInstance {
                     val
                 };
                 if let Some(sp) = shared_ptr {
-                    unsafe { (*sp)[start + i] = store_val; }
+                    unsafe { (&mut *sp)[start + i] = store_val; }
                 } else {
                     inst._tables.tables[ti][start + i] = store_val;
                 }
