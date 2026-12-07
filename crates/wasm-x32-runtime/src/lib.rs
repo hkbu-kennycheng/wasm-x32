@@ -1438,7 +1438,7 @@ fn dispatch_exn(exnref: i64, tag_id: u64) -> ! {
             r14: regs[4],
             r15: regs[5],
             rsp: regs[6],
-            rip: pad_rip,
+            resume_pc: pad_rip,
         };
         unsafe { trap_resume_trampoline(&buf as *const TrapJumpBuf) }
     }
