@@ -623,21 +623,17 @@ impl SpecInstance {
 
     fn invoke(&mut self, name: &str, args: &[WastArg<'_>]) -> InvokeOutcome {
         if self.tainted {
-            eprintln!("INVOKE_SKIP tainted: {}", name);
             return InvokeOutcome::Skipped;
         }
         let Some(&func_idx) = self.exports.get(name) else {
-            eprintln!("INVOKE_SKIP no_export: {}", name);
             return InvokeOutcome::Skipped;
         };
         let Some(ftype) = self.module.func_type_of(func_idx).cloned() else {
-            eprintln!("INVOKE_SKIP no_ftype: {}", name);
             return InvokeOutcome::Skipped;
         };
         if ftype.results.len() > 4
             || (ftype.results.len() >= 2 && ftype.results.iter().any(|v| *v == ValType::V128))
         {
-            eprintln!("INVOKE_SKIP results={:?}: {}", ftype.results, name);
             return InvokeOutcome::Skipped;
         }
         let mut raw_args = Vec::with_capacity(args.len());
@@ -1558,9 +1554,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                             stats.passed += 1;
                         } else if is_quote_wat {
                             // WAT text-syntax rule accepted by wast parser (not a binary validation failure)
-                            let (line, _) = span.linecol_in(src_ref);
-                            eprintln!("QUOTE_SKIP {}:{} ({})", path.file_name().unwrap().to_string_lossy(), line + 1, message);
-                            eprintln!("SKIP_LINE_1539 {}", path.file_name().unwrap().to_string_lossy());
+                                                        eprintln!("SKIP_LINE_1539 {}", path.file_name().unwrap().to_string_lossy());
                             stats.skipped += 1;
                         } else {
                             let (line, _) = span.linecol_in(src_ref);

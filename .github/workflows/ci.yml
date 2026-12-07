@@ -55,8 +55,8 @@ jobs:
         run: |
           target/release/wasm-x32-spec \
             --testsuite-dir third_party/testsuite \
-            --strict-all --strict-files i32.wast,i64.wast,int_literals.wast,int_exprs.wast,const.wast,f32_cmp.wast,f64_cmp.wast,f32_bitwise.wast,f64_bitwise.wast,local_get.wast,local_set.wast,local_tee.wast,nop.wast,unreachable.wast \
-            --min-passed 62074 \
+            --strict-all --strict-files i32.wast,i64.wast,int_literals.wast,int_exprs.wast,const.wast,f32_cmp.wast,f64_cmp.wast,f32_bitwise.wast,f64_bitwise.wast,local_get.wast,local_set.wast,local_tee.wast,nop.wast,unreachable.wast,names.wast,type-subtyping.wast \
+            --min-passed 62658 \
             --report testsuite-report.txt
 
       - name: Upload WebAssembly testsuite report
@@ -289,8 +289,8 @@ jobs:
           echo "=== Running official WebAssembly spec testsuite natively on linux-x32 ==="
           /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-spec \
             --testsuite-dir /cork/third_party/testsuite \
-            --strict-all --strict-files i32.wast,i64.wast,int_literals.wast,int_exprs.wast,const.wast,f32_cmp.wast,f64_cmp.wast,f32_bitwise.wast,f64_bitwise.wast,local_get.wast,local_set.wast,local_tee.wast,nop.wast,unreachable.wast \
-            --min-passed 62074
+            --strict-all --strict-files i32.wast,i64.wast,int_literals.wast,int_exprs.wast,const.wast,f32_cmp.wast,f64_cmp.wast,f32_bitwise.wast,f64_bitwise.wast,local_get.wast,local_set.wast,local_tee.wast,nop.wast,unreachable.wast,names.wast,type-subtyping.wast \
+            --min-passed 62658
 
           echo "=== Running x32 CLI info & benchmark ==="
           /cork/target/x86_64-unknown-linux-gnux32/release/wasm-x32-cli --info

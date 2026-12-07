@@ -4,7 +4,7 @@ Two-tier WebAssembly 2.0/3.0 + SIMD128 + Relaxed SIMD + Memory64 + Multi-Memory 
 
 ## Key Milestones (CI-Verified)
 
-- **Official WebAssembly Spec Testsuite (`WebAssembly/testsuite`)**: **`62,074` passed, `0` failed** (`99.95%` of all `62,111` directives across 258 `.wast` files) verified natively on **both** `x86_64 LP64` and `x86_64-unknown-linux-gnux32` (QEMU Gentoo x32 VM) with `--strict-all --min-passed 62074`.
+- **Official WebAssembly Spec Testsuite (`WebAssembly/testsuite`)**: **`62,658` passed, `0` failed, `6` skipped** (`99.99%` of all `62,664` directives across 258 `.wast` files) verified natively on **both** `x86_64 LP64` and `x86_64-unknown-linux-gnux32` (QEMU Gentoo x32 VM) with `--strict-all --min-passed 62658`.
 - **Sightglass Tier-1 vs. Tier-2 A/B Benchmarks (12 benchmarks)**: **`11.99x – 13.09x` geometric mean speedup** (99% CI, cycles), reaching **`111x+`** on `simd-v128`, **`42x+`** on `simd-f32x4-mem`, **`33x+`** on `simd-i32x4-mem`, and **`29x+`** on `simd-f64x2-mem`.
 - **True O(1)-stack tail calls**: Direct register-allocated `jmp` lowering for `return_call`, `return_call_indirect`, and `return_call_ref` in both Tier-1 and Tier-2 (passing 1,000,000-deep mutual tail recursion in `return_call.wast`).
 
@@ -56,7 +56,7 @@ cargo run --release --bin wasm-x32-cli
 git clone --depth 1 https://github.com/WebAssembly/testsuite third_party/testsuite
 cargo run --release -p wasm-x32-spec -- \
   --testsuite-dir third_party/testsuite \
-  --strict-all --min-passed 62074
+  --strict-all --min-passed 62658
 
 # 4. Cross-compile for Linux x32 ABI
 rustup target add x86_64-unknown-linux-gnux32
