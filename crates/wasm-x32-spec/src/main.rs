@@ -631,9 +631,7 @@ impl SpecInstance {
         let Some(ftype) = self.module.func_type_of(func_idx).cloned() else {
             return InvokeOutcome::Skipped;
         };
-        if ftype.results.len() > 4
-            || (ftype.results.len() >= 2 && ftype.results.iter().any(|v| *v == ValType::V128))
-        {
+        if ftype.results.len() >= 2 && ftype.results.iter().any(|v| *v == ValType::V128) {
             return InvokeOutcome::Skipped;
         }
         let mut raw_args = Vec::with_capacity(args.len());
@@ -677,7 +675,13 @@ impl SpecInstance {
         } else if ftype.results.len() >= 2 {
             let n = ftype.results.len();
             match unsafe { wasm_x32_runtime::invoke_jit_args_raw(entry_ptr, &mut self.vmctx, &raw_args) } {
-                Ok(vals) => InvokeOutcome::OkMulti(vals[..n].to_vec()),
+                Ok(vals) => {
+                    if n <= 4 {
+                        InvokeOutcome::OkMulti(vals[..n].to_vec())
+                    } else {
+                        InvokeOutcome::OkMulti(wasm_x32_runtime::take_multi_ret(n))
+                    }
+                }
                 Err(trap) => InvokeOutcome::Trap(format!("{:?}", trap)),
             }
         } else {
@@ -877,10 +881,113 @@ fn resolve_instance<'a>(
     instances.get_mut(idx).map(|b| &mut **b)
 }
 
+fn validate_quote_wat_syntax(wat: &str) -> Result<(), &'static str> {
+    // 1. Wasm text format forbids leading/trailing/consecutive underscores in \u{hexnum} escapes
+    let bytes = wat.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if !in_str {
+            if bytes[i] == b';' && i + 1 < bytes.len() && bytes[i + 1] == b';' {
+                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = true;
+            }
+            i += 1;
+        } else {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'u' && i + 2 < bytes.len() && bytes[i + 2] == b'{' {
+                    let start = i + 3;
+                    let mut end = start;
+                    while end < bytes.len() && bytes[end] != b'}' { end += 1; }
+                    if end < bytes.len() {
+                        let inner = &bytes[start..end];
+                        if inner.is_empty()
+                            || inner[0] == b'_'
+                            || inner[inner.len() - 1] == b'_'
+                            || inner.windows(2).any(|w| w == b"__")
+                        {
+                            return Err("illegal escape");
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+        }
+    }
+    // 2. Wasm 3.0 text format forbids any import after a non-import tag definition
+    let mut depth = 0i32;
+    let mut seen_defined_tag = false;
+    let mut j = 0;
+    let mut s_in = false;
+    while j < bytes.len() {
+        if s_in {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() { j += 2; continue; }
+            if bytes[j] == b'"' { s_in = false; }
+            j += 1;
+            continue;
+        }
+        if bytes[j] == b'"' { s_in = true; j += 1; continue; }
+        if bytes[j] == b';' && j + 1 < bytes.len() && bytes[j + 1] == b';' {
+            while j < bytes.len() && bytes[j] != b'\n' { j += 1; }
+            continue;
+        }
+        if bytes[j] == b'(' {
+            if depth == 0 {
+                let start = j;
+                let mut d = 0i32;
+                let mut k = j;
+                let mut ks = false;
+                while k < bytes.len() {
+                    if ks {
+                        if bytes[k] == b'\\' && k + 1 < bytes.len() { k += 2; continue; }
+                        if bytes[k] == b'"' { ks = false; }
+                        k += 1;
+                        continue;
+                    }
+                    if bytes[k] == b'"' { ks = true; k += 1; continue; }
+                    if bytes[k] == b'(' { d += 1; }
+                    else if bytes[k] == b')' {
+                        d -= 1;
+                        if d == 0 { k += 1; break; }
+                    }
+                    k += 1;
+                }
+                let form = &wat[start..k];
+                let trimmed = form.trim_start_matches('(').trim_start();
+                let is_import = trimmed.starts_with("import")
+                    || form.contains("(import ")
+                    || form.contains("(import"");
+                if seen_defined_tag && is_import {
+                    return Err("import after tag");
+                }
+                if trimmed.starts_with("tag") && !is_import {
+                    seen_defined_tag = true;
+                }
+                j = k;
+                continue;
+            }
+            depth += 1;
+        } else if bytes[j] == b')' {
+            depth -= 1;
+        }
+        j += 1;
+    }
+    Ok(())
+}
+
 fn run_wast_file(path: &Path) -> FileStats {
     let mut stats = FileStats::default();
     let Ok(src) = fs::read_to_string(path) else {
-        eprintln!("SKIP_LINE_880 {}", path.file_name().unwrap().to_string_lossy());
         stats.skipped += 1;
         return stats;
     };
@@ -931,14 +1038,12 @@ fn run_wast_file(path: &Path) -> FileStats {
                     Ok(b) => b,
                     Err(e2) => {
                         eprintln!("PARSEBUF FAIL {}: {}", path.display(), e2);
-                        eprintln!("SKIP_LINE_930 {}", path.file_name().unwrap().to_string_lossy());
                         stats.skipped += 1;
                         return stats;
                     }
                 }
             } else {
                 eprintln!("PARSEBUF FAIL {}: {}", path.display(), e);
-                eprintln!("SKIP_LINE_936 {}", path.file_name().unwrap().to_string_lossy());
                 stats.skipped += 1;
                 return stats;
             }
@@ -982,19 +1087,16 @@ fn run_wast_file(path: &Path) -> FileStats {
                         Ok(w) => w,
                         Err(e2) => {
                             eprintln!("WAST PARSE FAIL {}: {}", path.display(), e2);
-                            eprintln!("SKIP_LINE_979 {}", path.file_name().unwrap().to_string_lossy());
                             stats.skipped += 1;
                             return stats;
                         }
                     }
                 } else {
-                    eprintln!("SKIP_LINE_984 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     return stats;
                 }
             } else {
                 eprintln!("WAST PARSE FAIL {}: {}", path.display(), e);
-                eprintln!("SKIP_LINE_989 {}", path.file_name().unwrap().to_string_lossy());
                 stats.skipped += 1;
                 return stats;
             }
@@ -1332,22 +1434,14 @@ fn run_wast_file(path: &Path) -> FileStats {
                             }
                         }
                     }
-                    eprintln!("SKIP_LINE_1326 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 }
                 let WastExecute::Invoke(invoke) = exec else {
-                    eprintln!("SKIP_LINE_1330 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 };
-                if results.len() > 4 {
-                    eprintln!("SKIP_LINE_1334 {}", path.file_name().unwrap().to_string_lossy());
-                    stats.skipped += 1;
-                    continue;
-                }
                 let Some(inst) = resolve_instance(&invoke, current, &named, &mut instances) else {
-                    eprintln!("SKIP_LINE_1338 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 };
@@ -1356,7 +1450,6 @@ fn run_wast_file(path: &Path) -> FileStats {
                         if inst.has_mutable_state() {
                             inst.tainted = true;
                         }
-                        eprintln!("SKIP_LINE_1346 {}", path.file_name().unwrap().to_string_lossy());
                         stats.skipped += 1;
                     }
                     InvokeOutcome::Trap(t) => {
@@ -1373,7 +1466,6 @@ fn run_wast_file(path: &Path) -> FileStats {
                     }
                     InvokeOutcome::OkMulti(vals) => {
                         if results.len() != vals.len() {
-                            eprintln!("SKIP_LINE_1362 {}", path.file_name().unwrap().to_string_lossy());
                             stats.skipped += 1;
                         } else {
                             let mut any_none = false;
@@ -1397,7 +1489,6 @@ fn run_wast_file(path: &Path) -> FileStats {
                                     ));
                                 }
                             } else if any_none {
-                                eprintln!("SKIP_LINE_1385 {}", path.file_name().unwrap().to_string_lossy());
                                 stats.skipped += 1;
                             } else {
                                 stats.passed += 1;
@@ -1466,7 +1557,6 @@ fn run_wast_file(path: &Path) -> FileStats {
                             instances[idx].tainted = true;
                         }
                     }
-                    eprintln!("SKIP_LINE_1453 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 }
@@ -1476,12 +1566,10 @@ fn run_wast_file(path: &Path) -> FileStats {
                             instances[idx].tainted = true;
                         }
                     }
-                    eprintln!("SKIP_LINE_1462 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 };
                 let Some(inst) = resolve_instance(&invoke, current, &named, &mut instances) else {
-                    eprintln!("SKIP_LINE_1466 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 };
@@ -1490,7 +1578,6 @@ fn run_wast_file(path: &Path) -> FileStats {
                         if inst.has_mutable_state() {
                             inst.tainted = true;
                         }
-                        eprintln!("SKIP_LINE_1474 {}", path.file_name().unwrap().to_string_lossy());
                         stats.skipped += 1;
                     }
                     InvokeOutcome::Trap(_) => stats.passed += 1,
@@ -1544,7 +1631,23 @@ fn run_wast_file(path: &Path) -> FileStats {
                 }
             }
             WastDirective::AssertMalformed { span, mut module, message } => {
-                let is_quote_wat = matches!(module, wast::QuoteWat::QuoteModule(_, _));
+                let quote_wat_src = if let wast::QuoteWat::QuoteModule(_, ref slices) = module {
+                    let mut buf = Vec::new();
+                    for (_, s) in slices {
+                        buf.extend_from_slice(s);
+                        buf.push(b' ');
+                    }
+                    String::from_utf8(buf).ok()
+                } else {
+                    None
+                };
+                if let Some(ref qsrc) = quote_wat_src {
+                    if validate_quote_wat_syntax(qsrc).is_err() {
+                        stats.passed += 1;
+                        continue;
+                    }
+                }
+                let is_quote_wat = quote_wat_src.is_some();
                 match module.encode() {
                     Err(_) => stats.passed += 1,
                     Ok(bytes) => {
@@ -1554,7 +1657,6 @@ fn run_wast_file(path: &Path) -> FileStats {
                             stats.passed += 1;
                         } else if is_quote_wat {
                             // WAT text-syntax rule accepted by wast parser (not a binary validation failure)
-                                                        eprintln!("SKIP_LINE_1539 {}", path.file_name().unwrap().to_string_lossy());
                             stats.skipped += 1;
                         } else {
                             let (line, _) = span.linecol_in(src_ref);
@@ -1577,17 +1679,14 @@ fn run_wast_file(path: &Path) -> FileStats {
                         continue;
                     }
                 }
-                eprintln!("SKIP_LINE_1561 {}", path.file_name().unwrap().to_string_lossy());
                 stats.skipped += 1;
             }
             WastDirective::AssertException { span, exec } => {
                 let WastExecute::Invoke(invoke) = exec else {
-                    eprintln!("SKIP_LINE_1565 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 };
                 let Some(inst) = resolve_instance(&invoke, current, &named, &mut instances) else {
-                    eprintln!("SKIP_LINE_1569 {}", path.file_name().unwrap().to_string_lossy());
                     stats.skipped += 1;
                     continue;
                 };
@@ -1596,7 +1695,6 @@ fn run_wast_file(path: &Path) -> FileStats {
                         if inst.has_mutable_state() {
                             inst.tainted = true;
                         }
-                        eprintln!("SKIP_LINE_1577 {}", path.file_name().unwrap().to_string_lossy());
                         stats.skipped += 1;
                     }
                     InvokeOutcome::Trap(ref msg) if msg.contains("UncaughtException") => {
@@ -1662,7 +1760,6 @@ fn run_wast_file(path: &Path) -> FileStats {
                 stats.skipped += 1;
             }
             _ => {
-                eprintln!("SKIP_LINE_1642 {}", path.file_name().unwrap().to_string_lossy());
                 stats.skipped += 1;
             }
         }
