@@ -454,7 +454,10 @@ impl SpecInstance {
             if es.is_passive {
                 elem_segs_rt.push(evaluated);
             } else {
-                active_elems.push((es.table_idx as usize, es.offset as usize, evaluated));
+                let resolved_off = eval_gc_expr(&es.offset_expr, &globals, &mut gc_heap)
+                    .map(|v| (v as u32) as usize)
+                    .unwrap_or(es.offset as usize);
+                active_elems.push((es.table_idx as usize, resolved_off, evaluated));
                 elem_segs_rt.push(Vec::new());
             }
         }
@@ -548,9 +551,31 @@ impl SpecInstance {
             if !seg.is_passive {
                 let len = seg.data_len as usize;
                 let src = seg.data_offset as usize;
+                let resolved_off: u64 = match &seg.offset_expr {
+                    wasm_x32_frontend::GlobalInitExpr::Extended(ops) => {
+                        use wasm_x32_frontend::ConstOp;
+                        let mut st: Vec<i64> = Vec::new();
+                        for &op in ops {
+                            match op {
+                                ConstOp::I32(v) => st.push(v as u32 as i64),
+                                ConstOp::I64(v) => st.push(v),
+                                ConstOp::GlobalGet(gi) => st.push(inst._globals.get((gi as usize) * 2).copied().unwrap_or(0)),
+                                ConstOp::I32Add => { let b = st.pop().unwrap_or(0) as u32; let a = st.pop().unwrap_or(0) as u32; st.push(a.wrapping_add(b) as i64); }
+                                ConstOp::I32Sub => { let b = st.pop().unwrap_or(0) as u32; let a = st.pop().unwrap_or(0) as u32; st.push(a.wrapping_sub(b) as i64); }
+                                ConstOp::I32Mul => { let b = st.pop().unwrap_or(0) as u32; let a = st.pop().unwrap_or(0) as u32; st.push(a.wrapping_mul(b) as i64); }
+                                ConstOp::I64Add => { let b = st.pop().unwrap_or(0); let a = st.pop().unwrap_or(0); st.push(a.wrapping_add(b)); }
+                                ConstOp::I64Sub => { let b = st.pop().unwrap_or(0); let a = st.pop().unwrap_or(0); st.push(a.wrapping_sub(b)); }
+                                ConstOp::I64Mul => { let b = st.pop().unwrap_or(0); let a = st.pop().unwrap_or(0); st.push(a.wrapping_mul(b)); }
+                                ConstOp::RefI31 => {}
+                            }
+                        }
+                        st.last().copied().unwrap_or(0) as u64
+                    }
+                    _ => seg.offset,
+                };
                 let oob = match inst._memories.get_mut(seg.mem_idx.0 as usize) {
-                    Some(mem) if seg.offset <= mem.len() as u64 && (seg.offset as usize).saturating_add(len) <= mem.len() => {
-                        let start = seg.offset as usize;
+                    Some(mem) if resolved_off <= mem.len() as u64 && (resolved_off as usize).saturating_add(len) <= mem.len() => {
+                        let start = resolved_off as usize;
                         mem.as_mut_slice()[start..start + len].copy_from_slice(&inst.wasm[src..src + len]);
                         false
                     }

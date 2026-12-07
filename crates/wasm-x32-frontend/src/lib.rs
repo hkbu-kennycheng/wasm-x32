@@ -216,6 +216,7 @@ pub struct TablePlan {
 pub struct ElemSegment {
     pub table_idx: u32,
     pub offset: u32,
+    pub offset_expr: GlobalInitExpr,
     pub items: Vec<GlobalInitExpr>,
     pub is_passive: bool,
 }
@@ -224,6 +225,7 @@ pub struct ElemSegment {
 pub struct DataSegment {
     pub mem_idx: MemIdx,
     pub offset: u64,
+    pub offset_expr: GlobalInitExpr,
     pub data_offset: u32,
     pub data_len: u32,
     pub is_passive: bool,
@@ -482,6 +484,44 @@ impl<'a> Reader<'a> {
                 _ => None,
             };
             Ok((vt, rt))
+        }
+    }
+
+    fn read_offset_expr(&mut self) -> Result<(u64, GlobalInitExpr), DecodeError> {
+        let mut ops: Vec<ConstOp> = Vec::new();
+        let mut simple_val = 0u64;
+        let mut has_ext = false;
+        loop {
+            let op = self.read_u8()?;
+            match op {
+                0x0B => break,
+                0x41 => {
+                    let v = self.read_i64_leb()? as i32;
+                    simple_val = (v as u32) as u64;
+                    ops.push(ConstOp::I32(v));
+                }
+                0x42 => {
+                    let v = self.read_i64_leb()?;
+                    simple_val = v as u64;
+                    ops.push(ConstOp::I64(v));
+                }
+                0x23 => {
+                    has_ext = true;
+                    ops.push(ConstOp::GlobalGet(self.read_u32_leb()?));
+                }
+                0x6A => { has_ext = true; ops.push(ConstOp::I32Add); }
+                0x6B => { has_ext = true; ops.push(ConstOp::I32Sub); }
+                0x6C => { has_ext = true; ops.push(ConstOp::I32Mul); }
+                0x7C => { has_ext = true; ops.push(ConstOp::I64Add); }
+                0x7D => { has_ext = true; ops.push(ConstOp::I64Sub); }
+                0x7E => { has_ext = true; ops.push(ConstOp::I64Mul); }
+                other => return Err(DecodeError::InvalidTypeTag(other)),
+            }
+        }
+        if has_ext {
+            Ok((0, GlobalInitExpr::Extended(ops)))
+        } else {
+            Ok((simple_val, GlobalInitExpr::Const))
         }
     }
 
@@ -1006,17 +1046,14 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                     let flags = sr.read_u32_leb()?;
                     match flags {
                         0 => {
-                            let op = sr.read_u8()?;
-                            if op != 0x41 && op != 0x42 { return Err(DecodeError::InvalidTypeTag(op)); }
-                            let offset = sr.read_i64_leb()? as u32;
-                            let end_op = sr.read_u8()?;
-                            if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
+                            let (off, offset_expr) = sr.read_offset_expr()?;
                             let n = sr.read_u32_leb()?;
                             let mut items = Vec::with_capacity(n as usize);
                             for _ in 0..n { items.push(GlobalInitExpr::Val(sr.read_u32_leb()? as i64)); }
                             info.elem_segments.push(ElemSegment {
                                 table_idx: 0,
-                                offset,
+                                offset: off as u32,
+                                offset_expr,
                                 items,
                                 is_passive: false,
                             });
@@ -1029,24 +1066,22 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             info.elem_segments.push(ElemSegment {
                                 table_idx: 0,
                                 offset: 0,
+                                offset_expr: GlobalInitExpr::Const,
                                 items: if flags == 3 { Vec::new() } else { items },
                                 is_passive: true,
                             });
                         }
                         2 => {
                             let table_idx = sr.read_u32_leb()?;
-                            let op = sr.read_u8()?;
-                            if op != 0x41 && op != 0x42 { return Err(DecodeError::InvalidTypeTag(op)); }
-                            let offset = sr.read_i64_leb()? as u32;
-                            let end_op = sr.read_u8()?;
-                            if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
+                            let (off, offset_expr) = sr.read_offset_expr()?;
                             let _kind = sr.read_u8()?;
                             let n = sr.read_u32_leb()?;
                             let mut items = Vec::with_capacity(n as usize);
                             for _ in 0..n { items.push(GlobalInitExpr::Val(sr.read_u32_leb()? as i64)); }
                             info.elem_segments.push(ElemSegment {
                                 table_idx,
-                                offset,
+                                offset: off as u32,
+                                offset_expr,
                                 items,
                                 is_passive: false,
                             });
@@ -1054,15 +1089,11 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         4 | 5 | 6 | 7 => {
                             let is_passive = flags == 5 || flags == 7;
                             let table_idx = if flags == 6 { sr.read_u32_leb()? } else { 0 };
-                            let offset = if !is_passive {
-                                let op = sr.read_u8()?;
-                                if op != 0x41 && op != 0x42 { return Err(DecodeError::InvalidTypeTag(op)); }
-                                let off = sr.read_i64_leb()? as u32;
-                                let end_op = sr.read_u8()?;
-                                if end_op != 0x0B { return Err(DecodeError::InvalidTypeTag(end_op)); }
-                                off
+                            let (offset, offset_expr) = if !is_passive {
+                                let (o, e) = sr.read_offset_expr()?;
+                                (o as u32, e)
                             } else {
-                                0
+                                (0, GlobalInitExpr::Const)
                             };
                             if flags != 4 {
                                 let _reftype = sr.read_ref_type_byte()?;
@@ -1144,6 +1175,7 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             info.elem_segments.push(ElemSegment {
                                 table_idx,
                                 offset,
+                                offset_expr,
                                 items: if flags == 7 { Vec::new() } else { items },
                                 is_passive,
                             });
@@ -1189,22 +1221,14 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                 for _ in 0..count {
                     let mode = sr.read_u32_leb()?;
                     if mode == 0 {
-                        let op = sr.read_u8()?;
-                        let offset: u64 = match op {
-                            0x41 => (sr.read_i64_leb()? as u32) as u64,
-                            0x42 => sr.read_i64_leb()? as u64,
-                            _ => return Err(DecodeError::InvalidTypeTag(op)),
-                        };
-                        let end_op = sr.read_u8()?;
-                        if end_op != 0x0B {
-                            return Err(DecodeError::InvalidTypeTag(end_op));
-                        }
+                        let (offset, offset_expr) = sr.read_offset_expr()?;
                         let dlen = sr.read_u32_leb()? as usize;
                         let doff = sec_start + sr.pos;
                         let _ = sr.read_bytes(dlen)?;
                         info.data_segments.push(DataSegment {
                             mem_idx: MemIdx(0),
                             offset,
+                            offset_expr,
                             data_offset: doff as u32,
                             data_len: dlen as u32,
                             is_passive: false,
@@ -1216,28 +1240,21 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                         info.data_segments.push(DataSegment {
                             mem_idx: MemIdx(0),
                             offset: 0,
+                            offset_expr: GlobalInitExpr::Const,
                             data_offset: doff as u32,
                             data_len: dlen as u32,
                             is_passive: true,
                         });
                     } else if mode == 2 {
                         let mem_idx = MemIdx(sr.read_u32_leb()?);
-                        let op = sr.read_u8()?;
-                        let offset: u64 = match op {
-                            0x41 => (sr.read_i64_leb()? as u32) as u64,
-                            0x42 => sr.read_i64_leb()? as u64,
-                            _ => return Err(DecodeError::InvalidTypeTag(op)),
-                        };
-                        let end_op = sr.read_u8()?;
-                        if end_op != 0x0B {
-                            return Err(DecodeError::InvalidTypeTag(end_op));
-                        }
+                        let (offset, offset_expr) = sr.read_offset_expr()?;
                         let dlen = sr.read_u32_leb()? as usize;
                         let doff = sec_start + sr.pos;
                         let _ = sr.read_bytes(dlen)?;
                         info.data_segments.push(DataSegment {
                             mem_idx,
                             offset,
+                            offset_expr,
                             data_offset: doff as u32,
                             data_len: dlen as u32,
                             is_passive: false,
