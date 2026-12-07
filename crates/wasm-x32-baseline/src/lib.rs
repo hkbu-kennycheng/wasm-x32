@@ -483,7 +483,7 @@ pub fn compile_function(
             0x7C => ValType::F64,
             0x7B => ValType::V128,
             0x70 | 0x72 => ValType::FuncRef,
-            0x6F | 0x6E | 0x6D | 0x6C | 0x6B | 0x6A | 0x69 | 0x71 | 0x73 => ValType::ExternRef,
+            0x6F | 0x6E | 0x6D | 0x6C | 0x6B | 0x6A | 0x69 | 0x71 | 0x73 | 0x74 => ValType::ExternRef,
             0x63 | 0x64 => {
                 let _ = r.read_i64_leb()?;
                 ValType::FuncRef
@@ -616,7 +616,7 @@ pub fn compile_function(
             Ok((0, 0))
         } else if matches!(bt, -1 | -2 | -3 | -4 | -22..=-13) {
             Ok((0, 1))
-        } else if bt == -23 {
+        } else if bt == -23 || bt == -12 {
             Ok((0, 1))
         } else if bt == -28 || bt == -29 {
             let _ht = r.read_i64_leb()?;

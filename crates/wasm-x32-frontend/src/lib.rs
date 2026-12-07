@@ -50,7 +50,7 @@ impl ValType {
             0x7C => Ok(Self::F64),
             0x7B => Ok(Self::V128),
             0x70 | 0x72 => Ok(Self::FuncRef),
-            0x6F | 0x6E | 0x6D | 0x6C | 0x6B | 0x6A | 0x69 | 0x71 | 0x73 => Ok(Self::ExternRef),
+            0x6F | 0x6E | 0x6D | 0x6C | 0x6B | 0x6A | 0x69 | 0x71 | 0x73 | 0x74 => Ok(Self::ExternRef),
             other => Err(DecodeError::InvalidValType(other)),
         }
     }
@@ -127,11 +127,25 @@ pub struct MemoryPlan {
     pub is_memory64: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstOp {
+    I32(i32),
+    I64(i64),
+    GlobalGet(u32),
+    I32Add,
+    I32Sub,
+    I32Mul,
+    I64Add,
+    I64Sub,
+    I64Mul,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GlobalInitExpr {
     Const,
     Val(i64),
     GlobalRef(u32),
+    Extended(Vec<ConstOp>),
     ArrayNewDefault { type_idx: u32, len: u32 },
     ArrayNew { type_idx: u32, init_val: i64, len: u32 },
     ArrayNewFixed { type_idx: u32, vals: Vec<i64> },
@@ -771,12 +785,22 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                     let mut init_global_ref = None;
                     let mut init_gc = GlobalInitExpr::Const;
                     let mut cstack: Vec<i64> = Vec::new();
+                    let mut ext_ops: Vec<ConstOp> = Vec::new();
+                    let mut has_ext_arith = false;
                     loop {
                         let op = sr.read_u8()?;
                         match op {
                             0x0B => break,
-                            0x41 => cstack.push(sr.read_i64_leb()?),
-                            0x42 => cstack.push(sr.read_i64_leb()?),
+                            0x41 => {
+                                let v = sr.read_i64_leb()?;
+                                cstack.push(v);
+                                ext_ops.push(ConstOp::I32(v as i32));
+                            }
+                            0x42 => {
+                                let v = sr.read_i64_leb()?;
+                                cstack.push(v);
+                                ext_ops.push(ConstOp::I64(v));
+                            }
                             0x43 => cstack.push(u32::from_le_bytes(sr.read_bytes(4)?.try_into().unwrap()) as i64),
                             0x44 => cstack.push(i64::from_le_bytes(sr.read_bytes(8)?.try_into().unwrap())),
                             0xD0 => { let _ = sr.read_i64_leb()?; cstack.push(-1i64); }
@@ -785,7 +809,14 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                                 let gi = sr.read_u32_leb()?;
                                 init_global_ref = Some(gi);
                                 cstack.push(0);
+                                ext_ops.push(ConstOp::GlobalGet(gi));
                             }
+                            0x6A => { has_ext_arith = true; ext_ops.push(ConstOp::I32Add); }
+                            0x6B => { has_ext_arith = true; ext_ops.push(ConstOp::I32Sub); }
+                            0x6C => { has_ext_arith = true; ext_ops.push(ConstOp::I32Mul); }
+                            0x7C => { has_ext_arith = true; ext_ops.push(ConstOp::I64Add); }
+                            0x7D => { has_ext_arith = true; ext_ops.push(ConstOp::I64Sub); }
+                            0x7E => { has_ext_arith = true; ext_ops.push(ConstOp::I64Mul); }
                             0xFD => {
                                 let sub = sr.read_u32_leb()?;
                                 if sub != 12 {
@@ -847,6 +878,9 @@ pub fn parse_module(wasm: &[u8]) -> Result<ModuleInfo, DecodeError> {
                             }
                             other => return Err(DecodeError::InvalidTypeTag(other)),
                         }
+                    }
+                    if has_ext_arith && matches!(init_gc, GlobalInitExpr::Const) {
+                        init_gc = GlobalInitExpr::Extended(ext_ops);
                     }
                     if let Some(&v) = cstack.last() {
                         init_i64 = v;

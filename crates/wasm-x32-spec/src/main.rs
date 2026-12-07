@@ -183,6 +183,24 @@ impl SpecInstance {
                 GlobalInitExpr::Const => None,
                 GlobalInitExpr::Val(v) => Some(*v),
                 GlobalInitExpr::GlobalRef(gi) => Some(globals_slice.get((*gi as usize) * 2).copied().unwrap_or(0)),
+                GlobalInitExpr::Extended(ops) => {
+                    use wasm_x32_frontend::ConstOp;
+                    let mut st: Vec<i64> = Vec::new();
+                    for &op in ops {
+                        match op {
+                            ConstOp::I32(v) => st.push(v as u32 as i64),
+                            ConstOp::I64(v) => st.push(v),
+                            ConstOp::GlobalGet(gi) => st.push(globals_slice.get((gi as usize) * 2).copied().unwrap_or(0)),
+                            ConstOp::I32Add => { let b = st.pop().unwrap_or(0) as u32; let a = st.pop().unwrap_or(0) as u32; st.push(a.wrapping_add(b) as i64); }
+                            ConstOp::I32Sub => { let b = st.pop().unwrap_or(0) as u32; let a = st.pop().unwrap_or(0) as u32; st.push(a.wrapping_sub(b) as i64); }
+                            ConstOp::I32Mul => { let b = st.pop().unwrap_or(0) as u32; let a = st.pop().unwrap_or(0) as u32; st.push(a.wrapping_mul(b) as i64); }
+                            ConstOp::I64Add => { let b = st.pop().unwrap_or(0); let a = st.pop().unwrap_or(0); st.push(a.wrapping_add(b)); }
+                            ConstOp::I64Sub => { let b = st.pop().unwrap_or(0); let a = st.pop().unwrap_or(0); st.push(a.wrapping_sub(b)); }
+                            ConstOp::I64Mul => { let b = st.pop().unwrap_or(0); let a = st.pop().unwrap_or(0); st.push(a.wrapping_mul(b)); }
+                        }
+                    }
+                    Some(st.last().copied().unwrap_or(0))
+                }
                 GlobalInitExpr::StructNew { type_idx, vals } => {
                     heap.push(wasm_x32_runtime::GcObject { type_idx: *type_idx, is_array: false, fields: vals.clone() });
                     Some((wasm_x32_runtime::GC_REF_TAG | heap.len() as u64) as i64)
@@ -469,6 +487,7 @@ impl SpecInstance {
                 }
                 WastArg::Core(WastArgCore::RefNull(_)) => raw_args.push(-1i64),
                 WastArg::Core(WastArgCore::RefExtern(n)) => raw_args.push(*n as i64),
+                WastArg::Core(WastArgCore::RefHost(n)) => raw_args.push(*n as i64),
                 _ => return InvokeOutcome::Skipped,
             }
         }
@@ -562,7 +581,7 @@ fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
                 Some(Err(format!("expected ref.null (-1), got {}", actual)))
             }
         }
-        WastRet::Core(WastRetCore::RefExtern(exp)) => {
+        WastRet::Core(WastRetCore::RefExtern(exp)) | WastRet::Core(WastRetCore::RefHost(exp)) => {
             let ok = match exp {
                 Some(n) => actual == *n as i64,
                 None => actual != -1i64,
@@ -570,7 +589,14 @@ fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
             if ok {
                 Some(Ok(()))
             } else {
-                Some(Err(format!("expected ref.extern {:?}, got {}", exp, actual)))
+                Some(Err(format!("expected ref.extern/host {:?}, got {}", exp, actual)))
+            }
+        }
+        WastRet::Core(WastRetCore::RefExn) => {
+            if actual != -1i64 {
+                Some(Ok(()))
+            } else {
+                Some(Err("expected non-null exnref, got null".into()))
             }
         }
         WastRet::Core(WastRetCore::RefFunc(_))
@@ -722,14 +748,15 @@ fn run_wast_file(path: &Path) -> FileStats {
                 }
             }
             WastDirective::Register { name, module, .. } => {
-                let src_wasm = if let Some(id) = module {
-                    named.get(id.name()).filter(|i| !i.has_mutable_state()).map(|i| i.wasm.clone())
+                let src_info = if let Some(id) = module {
+                    named.get(id.name()).map(|i| (i.wasm.clone(), i.has_mutable_state()))
                 } else {
-                    current.as_ref().filter(|i| !i.has_mutable_state()).map(|i| i.wasm.clone())
+                    current.as_ref().map(|i| (i.wasm.clone(), i.has_mutable_state()))
                 };
-                if let Some(bytes) = src_wasm {
+                if let Some((bytes, is_mut_mod)) = src_info {
                     if let Ok(kept_raw) = SpecInstance::from_wasm(bytes, &env) {
                         let kept = Box::new(kept_raw);
+                        if !is_mut_mod {
                         for (exp_name, &fi) in &kept.exports {
                             let is_leaf = matches!(
                                 kept.compiled.get(&fi.0),
@@ -749,6 +776,7 @@ fn run_wast_file(path: &Path) -> FileStats {
                                     env.funcs.insert((name.to_string(), exp_name.clone()), (ptr, hash));
                                 }
                             }
+                        }
                         }
                         for (gname, &gidx) in &kept.global_exports {
                             if let Some(vt) = kept.module.global_type_of(gidx) {
@@ -1146,7 +1174,8 @@ fn run_wast_file(path: &Path) -> FileStats {
                             Err(e)
                                 if e.contains("unresolved")
                                     || e.contains("mismatch")
-                                    || e.contains("out of bounds") =>
+                                    || e.contains("out of bounds")
+                                    || e.contains("incompatible") =>
                             {
                                 stats.passed += 1;
                                 continue;
