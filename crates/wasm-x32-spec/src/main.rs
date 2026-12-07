@@ -530,8 +530,13 @@ enum InvokeOutcome {
 }
 
 fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
+    let WastRet::Core(c) = ret else { return None; };
+    check_result_core(actual, c)
+}
+
+fn check_result_core(actual: i64, ret: &WastRetCore<'_>) -> Option<Result<(), String>> {
     match ret {
-        WastRet::Core(WastRetCore::I32(exp)) => {
+        WastRetCore::I32(exp) => {
             let got = actual as i32;
             if got == *exp {
                 Some(Ok(()))
@@ -539,14 +544,14 @@ fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
                 Some(Err(format!("expected i32 {}, got {}", exp, got)))
             }
         }
-        WastRet::Core(WastRetCore::I64(exp)) => {
+        WastRetCore::I64(exp) => {
             if actual == *exp {
                 Some(Ok(()))
             } else {
                 Some(Err(format!("expected i64 {}, got {}", exp, actual)))
             }
         }
-        WastRet::Core(WastRetCore::F32(pat)) => {
+        WastRetCore::F32(pat) => {
             let got_bits = actual as u32;
             let got_f = f32::from_bits(got_bits);
             let ok = match pat {
@@ -560,7 +565,7 @@ fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
                 Some(Err(format!("expected f32 {:?}, got {:#010x} ({})", pat, got_bits, got_f)))
             }
         }
-        WastRet::Core(WastRetCore::F64(pat)) => {
+        WastRetCore::F64(pat) => {
             let got_bits = actual as u64;
             let got_f = f64::from_bits(got_bits);
             let ok = match pat {
@@ -574,14 +579,14 @@ fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
                 Some(Err(format!("expected f64 {:?}, got {:#018x} ({})", pat, got_bits, got_f)))
             }
         }
-        WastRet::Core(WastRetCore::RefNull(_)) => {
+        WastRetCore::RefNull(_) => {
             if actual == -1i64 {
                 Some(Ok(()))
             } else {
                 Some(Err(format!("expected ref.null (-1), got {}", actual)))
             }
         }
-        WastRet::Core(WastRetCore::RefExtern(exp)) => {
+        WastRetCore::RefExtern(exp) => {
             let ok = match exp {
                 Some(n) => actual == *n as i64,
                 None => actual != -1i64,
@@ -592,29 +597,29 @@ fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
                 Some(Err(format!("expected ref.extern {:?}, got {}", exp, actual)))
             }
         }
-        WastRet::Core(WastRetCore::RefHost(n)) => {
+        WastRetCore::RefHost(n) => {
             if actual == *n as i64 {
                 Some(Ok(()))
             } else {
                 Some(Err(format!("expected ref.host {}, got {}", n, actual)))
             }
         }
-        WastRet::Core(WastRetCore::RefFunc(_))
-        | WastRet::Core(WastRetCore::RefAny)
-        | WastRet::Core(WastRetCore::RefEq)
-        | WastRet::Core(WastRetCore::RefI31)
-        | WastRet::Core(WastRetCore::RefStruct)
-        | WastRet::Core(WastRetCore::RefArray) => {
+        WastRetCore::RefFunc(_)
+        | WastRetCore::RefAny
+        | WastRetCore::RefEq
+        | WastRetCore::RefI31
+        | WastRetCore::RefStruct
+        | WastRetCore::RefArray => {
             if actual != -1i64 {
                 Some(Ok(()))
             } else {
                 Some(Err("expected non-null reference, got null".into()))
             }
         }
-        WastRet::Core(WastRetCore::Either(alts)) => {
+        WastRetCore::Either(alts) => {
             let mut any_supported = false;
             for alt in alts {
-                match check_result(actual, &WastRet::Core(alt.clone())) {
+                match check_result_core(actual, alt) {
                     Some(Ok(())) => return Some(Ok(())),
                     Some(Err(_)) => any_supported = true,
                     None => {}
@@ -632,10 +637,15 @@ fn check_result(actual: i64, ret: &WastRet<'_>) -> Option<Result<(), String>> {
 
 
 fn check_v128_result(actual: [u8; 16], ret: &WastRet<'_>) -> Option<Result<(), String>> {
-    if let WastRet::Core(WastRetCore::Either(alts)) = ret {
+    let WastRet::Core(c) = ret else { return None; };
+    check_v128_result_core(actual, c)
+}
+
+fn check_v128_result_core(actual: [u8; 16], ret: &WastRetCore<'_>) -> Option<Result<(), String>> {
+    if let WastRetCore::Either(alts) = ret {
         let mut any_supported = false;
         for alt in alts {
-            match check_v128_result(actual, &WastRet::Core(alt.clone())) {
+            match check_v128_result_core(actual, alt) {
                 Some(Ok(())) => return Some(Ok(())),
                 Some(Err(_)) => any_supported = true,
                 None => {}
@@ -647,7 +657,7 @@ fn check_v128_result(actual: [u8; 16], ret: &WastRet<'_>) -> Option<Result<(), S
             None
         };
     }
-    let WastRet::Core(WastRetCore::V128(pat)) = ret else {
+    let WastRetCore::V128(pat) = ret else {
         return None;
     };
     let ok = match pat {
