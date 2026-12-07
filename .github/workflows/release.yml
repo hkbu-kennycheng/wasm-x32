@@ -54,8 +54,8 @@ jobs:
         shell: bash
         run: |
           cargo build --release --target ${{ matrix.target }} \
-            --bin wasm-x32-cli \
-            --bin wasm-x32-spec \
+            -p wasm-x32-cli \
+            -p wasm-x32-spec \
             -p wasm-x32-sightglass
 
       - name: Build fully static musl binaries

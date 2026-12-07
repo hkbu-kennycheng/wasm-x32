@@ -33,6 +33,7 @@ fn main() {
         base_flags.push("-U_FORTIFY_SOURCE");
         base_flags.push("-D_FORTIFY_SOURCE=0");
         base_flags.push("-fno-stack-protector");
+        base_flags.push("-fno-threadsafe-statics");
     }
 
     let simdutf_obj = out_dir.join("simdutf.o");
