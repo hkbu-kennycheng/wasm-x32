@@ -768,9 +768,9 @@ impl Assembler {
 
     /// `lea dst, [rip + label]` (64-bit address of local label).
     pub fn lea_label(&mut self, dst: Gpr, label: Label) {
-        self.emit_rex(true, dst.is_hi(), false, false);
+        self.emit_rex(true, dst.hi(), false, false);
         self.emit_u8(0x8D);
-        self.emit_u8(0x05 | (dst.low3() << 3));
+        self.emit_u8(0x05 | (dst.enc() << 3));
         self.fixups.push(Fixup {
             patch_offset: self.code.len(),
             label,
